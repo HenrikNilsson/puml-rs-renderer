@@ -1,0 +1,9 @@
+[package]
+name = "puml-rs"
+version = "0.1.0"
+edition = "2024"
+description = "Pure-Rust PlantUML to resvg-safe SVG renderer designed for Zed integration"
+license = "MIT"
+readme = "README.md"
+keywords = ["plantuml", "puml", "svg", "diagram", "zed"]
+categories = ["graphics", "rendering", "parser-implementations"]

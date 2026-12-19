@@ -1,0 +1,11 @@
+@startuml
+title Build Pipeline
+start
+:Compile code;
+if (Tests pass?) then (yes)
+  :Publish artifact;
+else (no)
+  :Notify team;
+endif
+stop
+@enduml

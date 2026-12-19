@@ -1,0 +1,18 @@
+@startuml
+title Auth Flow
+actor "End User" as U
+participant "API Gateway" as API
+database "User DB" as DB
+
+U -> API: POST /login
+API -> DB: lookup user
+DB -> DB: verify hash
+alt valid credentials
+  DB --> API: user record
+  API --> U: 200 OK (JWT)
+  note right of API: token expires in 1h
+else invalid password
+  DB --> API: not found
+  API --> U: 401 Unauthorized
+end
+@enduml

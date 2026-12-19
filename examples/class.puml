@@ -1,0 +1,13 @@
+@startuml
+title Domain Model
+interface Repository {
+  +save(entity)
+  +find_by_id(id)
+}
+class User {
+  +id: u64
+  +name: String
+  +rename(new_name)
+}
+User ..|> Repository: implements
+@enduml
