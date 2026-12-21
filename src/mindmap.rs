@@ -19,7 +19,7 @@ pub(crate) fn looks_like_mindmap_or_wbs(source: &str) -> bool {
 pub(crate) fn render(
     source: &str,
     theme: &DiagramTheme,
-    measure_width: Option<&MeasureWidthFn>,
+    measure_width: Option<&MeasureWidthFn<'_>>,
 ) -> Result<String, RenderError> {
     let mut nodes: Vec<TreeNode> = Vec::new();
     let mut title: Option<String> = None;

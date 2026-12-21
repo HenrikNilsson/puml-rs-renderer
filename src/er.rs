@@ -2,13 +2,14 @@
 
 use std::fmt::Write as _;
 
-use crate::svg::{escape_xml, estimate_width};
-use crate::{DiagramTheme, MeasureWidthFn, RenderError, TextStyle};
+use crate::svg::{element_attrs, escape_xml, estimate_width, line_bounds, rect_bounds};
+use crate::{DiagramTheme, MeasureWidthFn, RenderError, RenderWarning, RenderedElement, TextStyle};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Entity {
     name: String,
     attributes: Vec<String>,
+    source_line: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -16,50 +17,18 @@ struct ErRelation {
     from: usize,
     to: usize,
     label: String,
+    source_line: Option<usize>,
+}
+
+struct ErRenderOutput {
+    svg: String,
+    elements: Vec<RenderedElement>,
+    view_box: Option<crate::SvgRect>,
 }
 
 pub(crate) fn looks_like_er_diagram(source: &str) -> bool {
-    for raw in source.lines() {
-        let line = raw.trim();
-        if line.is_empty() || line.starts_with('\'') || line.starts_with("@startuml") {
-            continue;
-        }
-        if line.starts_with("entity ")
-            || line.contains("||--")
-            || line.contains("}o--")
-            || line.contains("}|--")
-            || line.contains("--o{")
-            || line.contains("--|{")
-        {
-            return true;
-        }
-    }
-    false
-}
-
-fn get_or_add(entities: &mut Vec<Entity>, name: &str) -> usize {
-    let name = name.trim().trim_matches('"');
-    if let Some(idx) = entities.iter().position(|e| e.name == name) {
-        idx
-    } else {
-        let idx = entities.len();
-        entities.push(Entity {
-            name: name.to_string(),
-            attributes: Vec::new(),
-        });
-        idx
-    }
-}
-
-pub(crate) fn render(
-    source: &str,
-    theme: &DiagramTheme,
-    measure_width: Option<&MeasureWidthFn>,
-) -> Result<String, RenderError> {
-    let mut title: Option<String> = None;
-    let mut entities: Vec<Entity> = Vec::new();
-    let mut relations: Vec<ErRelation> = Vec::new();
-    let mut current: Option<usize> = None;
+    let mut has_entity = false;
+    let mut has_er_relation = false;
 
     for raw in source.lines() {
         let line = raw.trim();
@@ -67,8 +36,96 @@ pub(crate) fn render(
             || line.starts_with('\'')
             || line.starts_with("@startuml")
             || line.starts_with("@enduml")
+            || line.starts_with("title ")
             || line.starts_with("skinparam ")
+            || line.starts_with("hide ")
         {
+            continue;
+        }
+
+        if line.starts_with("entity ") {
+            has_entity = true;
+        }
+
+        if line.contains("||--")
+            || line.contains("}o--")
+            || line.contains("}|--")
+            || line.contains("}o..")
+            || line.contains("}|..")
+            || line.contains("..o{")
+            || line.contains("..|{")
+            || line.contains("--o{")
+            || line.contains("--|{")
+            || line.contains("o{--")
+            || line.contains("|{--")
+        {
+            has_er_relation = true;
+        }
+    }
+
+    // `entity` alone is ambiguous (sequence participants can be entities).
+    // Require ER cardinality/relation syntax to classify as ER.
+    has_er_relation && (has_entity || true)
+}
+
+fn get_or_add(entities: &mut Vec<Entity>, name: &str, source_line: Option<usize>) -> usize {
+    let name = name.trim().trim_matches('"');
+    if let Some(idx) = entities.iter().position(|e| e.name == name) {
+        if entities[idx].source_line.is_none() {
+            entities[idx].source_line = source_line;
+        }
+        idx
+    } else {
+        let idx = entities.len();
+        entities.push(Entity {
+            name: name.to_string(),
+            attributes: Vec::new(),
+            source_line,
+        });
+        idx
+    }
+}
+
+pub(crate) fn render_with_report(
+    source: &str,
+    theme: &DiagramTheme,
+    measure_width: Option<&MeasureWidthFn<'_>>,
+) -> Result<crate::RenderReport, RenderError> {
+    let (out, warnings) = render_internal(source, theme, measure_width)?;
+    Ok(crate::RenderReport {
+        svg: out.svg,
+        diagram_kind: crate::DiagramKind::Er,
+        warnings,
+        elements: out.elements,
+        view_box: out.view_box,
+    })
+}
+
+fn render_internal(
+    source: &str,
+    theme: &DiagramTheme,
+    measure_width: Option<&MeasureWidthFn<'_>>,
+) -> Result<(ErRenderOutput, Vec<RenderWarning>), RenderError> {
+    let mut title: Option<String> = None;
+    let mut entities: Vec<Entity> = Vec::new();
+    let mut relations: Vec<ErRelation> = Vec::new();
+    let mut current: Option<usize> = None;
+    let mut warnings: Vec<RenderWarning> = Vec::new();
+
+    for (line_no0, raw) in source.lines().enumerate() {
+        let line_no = line_no0 + 1;
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('\'') {
+            continue;
+        }
+        if line.starts_with("@startuml") || line.starts_with("@enduml") {
+            continue;
+        }
+        if line.starts_with("skinparam ") || line.starts_with("hide ") {
+            warnings.push(RenderWarning {
+                message: "ER diagram style lines are ignored".to_string(),
+                source_line: Some(line_no),
+            });
             continue;
         }
 
@@ -89,7 +146,7 @@ pub(crate) fn render(
         if let Some(rest) = line.strip_prefix("entity ") {
             let opens = rest.ends_with('{');
             let name = rest.trim_end_matches('{').trim();
-            let idx = get_or_add(&mut entities, name);
+            let idx = get_or_add(&mut entities, name, Some(line_no));
             if opens {
                 current = Some(idx);
             }
@@ -101,10 +158,21 @@ pub(crate) fn render(
                 Some((r, l)) => (r.trim(), l.trim().to_string()),
                 None => (rhs_label.trim(), String::new()),
             };
-            let from = get_or_add(&mut entities, lhs);
-            let to = get_or_add(&mut entities, rhs);
-            relations.push(ErRelation { from, to, label });
+            let from = get_or_add(&mut entities, lhs, Some(line_no));
+            let to = get_or_add(&mut entities, rhs, Some(line_no));
+            relations.push(ErRelation {
+                from,
+                to,
+                label,
+                source_line: Some(line_no),
+            });
+            continue;
         }
+
+        warnings.push(RenderWarning {
+            message: "ER diagram line was ignored".to_string(),
+            source_line: Some(line_no),
+        });
     }
 
     if entities.is_empty() {
@@ -152,6 +220,7 @@ pub(crate) fn render(
     let total_h = y + max_h + padding;
 
     let mut svg = String::new();
+    let mut elements = Vec::new();
     let _ = writeln!(
         svg,
         r#"<svg xmlns="http://www.w3.org/2000/svg" width="{total_w:.1}" height="{total_h:.1}" viewBox="0 0 {total_w:.1} {total_h:.1}" font-family="{font}">"#,
@@ -175,16 +244,29 @@ pub(crate) fn render(
         );
     }
 
-    for rel in &relations {
+    for (i, rel) in relations.iter().enumerate() {
         let x1 = xs[rel.from] + widths[rel.from] / 2.0;
         let y1 = y + heights[rel.from] / 2.0;
         let x2 = xs[rel.to] + widths[rel.to] / 2.0;
         let y2 = y + heights[rel.to] / 2.0;
+        let rel_id = format!("er-relation-{}", i + 1);
+        let attrs = element_attrs(&rel_id, "relation", rel.source_line);
         let _ = writeln!(
             svg,
-            r#"  <line x1="{x1:.1}" y1="{y1:.1}" x2="{x2:.1}" y2="{y2:.1}" stroke="{accent}" stroke-width="1.5"/>"#,
+            r#"  <line x1="{x1:.1}" y1="{y1:.1}" x2="{x2:.1}" y2="{y2:.1}" stroke="{accent}" stroke-width="1.5"{attrs}/>"#,
             accent = escape_xml(&theme.accent),
         );
+        elements.push(RenderedElement {
+            id: rel_id,
+            kind: "relation".to_string(),
+            source_line: rel.source_line,
+            label: if rel.label.is_empty() {
+                None
+            } else {
+                Some(rel.label.clone())
+            },
+            bounds: Some(line_bounds(x1, y1, x2, y2, 6.0)),
+        });
         if !rel.label.is_empty() {
             let _ = writeln!(
                 svg,
@@ -198,18 +280,28 @@ pub(crate) fn render(
         }
     }
 
-    for (((ent, &x), &w), &h) in entities
+    for (i, (((ent, &x), &w), &h)) in entities
         .iter()
         .zip(xs.iter())
         .zip(widths.iter())
         .zip(heights.iter())
+        .enumerate()
     {
+        let entity_id = format!("entity-{}", i + 1);
+        let attrs = element_attrs(&entity_id, "entity", ent.source_line);
         let _ = writeln!(
             svg,
-            r#"  <rect x="{x:.1}" y="{y:.1}" width="{w:.1}" height="{h:.1}" rx="4" fill="{surface}" stroke="{border}" stroke-width="1.5"/>"#,
+            r#"  <rect x="{x:.1}" y="{y:.1}" width="{w:.1}" height="{h:.1}" rx="4" fill="{surface}" stroke="{border}" stroke-width="1.5"{attrs}/>"#,
             surface = escape_xml(&theme.surface),
             border = escape_xml(&theme.border),
         );
+        elements.push(RenderedElement {
+            id: entity_id,
+            kind: "entity".to_string(),
+            source_line: ent.source_line,
+            label: Some(ent.name.clone()),
+            bounds: Some(rect_bounds(x, y, w, h)),
+        });
         let _ = writeln!(
             svg,
             r#"  <line x1="{x:.1}" y1="{:.1}" x2="{:.1}" y2="{:.1}" stroke="{border}" stroke-width="1.1"/>"#,
@@ -242,7 +334,14 @@ pub(crate) fn render(
     }
 
     svg.push_str("</svg>\n");
-    Ok(svg)
+    Ok((
+        ErRenderOutput {
+            svg,
+            elements,
+            view_box: Some(rect_bounds(0.0, 0.0, total_w, total_h)),
+        },
+        warnings,
+    ))
 }
 
 fn split_er_relation(line: &str) -> Option<(&str, &str)> {

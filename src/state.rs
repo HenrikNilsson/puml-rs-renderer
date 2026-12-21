@@ -2,14 +2,15 @@
 
 use std::fmt::Write as _;
 
-use crate::svg::{escape_xml, estimate_width};
-use crate::{DiagramTheme, MeasureWidthFn, RenderError, TextStyle};
+use crate::svg::{element_attrs, escape_xml, estimate_width, line_bounds, rect_bounds};
+use crate::{DiagramTheme, MeasureWidthFn, RenderError, RenderWarning, RenderedElement, TextStyle};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct StateNode {
     id: String,
     label: String,
     is_endpoint: bool,
+    source_line: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -17,6 +18,7 @@ struct Transition {
     from: usize,
     to: usize,
     label: String,
+    source_line: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -24,6 +26,7 @@ struct StateDiagram {
     title: Option<String>,
     states: Vec<StateNode>,
     transitions: Vec<Transition>,
+    warnings: Vec<RenderWarning>,
 }
 
 pub(crate) fn looks_like_state_diagram(source: &str) -> bool {
@@ -44,18 +47,40 @@ pub(crate) fn looks_like_state_diagram(source: &str) -> bool {
     false
 }
 
-pub(crate) fn render(
-    source: &str,
-    theme: &DiagramTheme,
-    measure_width: Option<&MeasureWidthFn>,
-) -> Result<String, RenderError> {
-    let diagram = parse_state_diagram(source)?;
-    Ok(render_state_svg(&diagram, theme, measure_width))
+struct StateRenderOutput {
+    svg: String,
+    elements: Vec<RenderedElement>,
+    view_box: Option<crate::SvgRect>,
 }
 
-fn get_or_add_state(states: &mut Vec<StateNode>, id: &str, label: Option<&str>) -> usize {
+pub(crate) fn render_with_report(
+    source: &str,
+    theme: &DiagramTheme,
+    measure_width: Option<&MeasureWidthFn<'_>>,
+) -> Result<crate::RenderReport, RenderError> {
+    let diagram = parse_state_diagram(source)?;
+    let warnings = diagram.warnings.clone();
+    let out = render_state_svg(&diagram, theme, measure_width);
+    Ok(crate::RenderReport {
+        svg: out.svg,
+        diagram_kind: crate::DiagramKind::State,
+        warnings,
+        elements: out.elements,
+        view_box: out.view_box,
+    })
+}
+
+fn get_or_add_state(
+    states: &mut Vec<StateNode>,
+    id: &str,
+    label: Option<&str>,
+    source_line: Option<usize>,
+) -> usize {
     let id = id.trim().trim_matches('"');
     if let Some(idx) = states.iter().position(|s| s.id == id) {
+        if states[idx].source_line.is_none() {
+            states[idx].source_line = source_line;
+        }
         idx
     } else {
         let idx = states.len();
@@ -63,6 +88,7 @@ fn get_or_add_state(states: &mut Vec<StateNode>, id: &str, label: Option<&str>) 
             id: id.to_string(),
             label: label.unwrap_or(id).to_string(),
             is_endpoint: id == "[*]",
+            source_line,
         });
         idx
     }
@@ -72,16 +98,22 @@ fn parse_state_diagram(source: &str) -> Result<StateDiagram, RenderError> {
     let mut title: Option<String> = None;
     let mut states: Vec<StateNode> = Vec::new();
     let mut transitions: Vec<Transition> = Vec::new();
+    let mut warnings: Vec<RenderWarning> = Vec::new();
 
-    for raw_line in source.lines() {
+    for (line_no0, raw_line) in source.lines().enumerate() {
+        let line_no = line_no0 + 1;
         let line = raw_line.trim();
-        if line.is_empty()
-            || line.starts_with('\'')
-            || line.starts_with("@startuml")
-            || line.starts_with("@enduml")
-            || line.starts_with("skinparam ")
-            || line.starts_with("hide ")
-        {
+        if line.is_empty() || line.starts_with('\'') {
+            continue;
+        }
+        if line.starts_with("@startuml") || line.starts_with("@enduml") {
+            continue;
+        }
+        if line.starts_with("skinparam ") || line.starts_with("hide ") {
+            warnings.push(RenderWarning {
+                message: "state diagram style lines are ignored".to_string(),
+                source_line: Some(line_no),
+            });
             continue;
         }
 
@@ -91,12 +123,23 @@ fn parse_state_diagram(source: &str) -> Result<StateDiagram, RenderError> {
         }
 
         if let Some(rest) = line.strip_prefix("state ") {
-            let trimmed = rest.trim();
+            let trimmed = rest.trim().trim_end_matches('{').trim();
             if let Some((label, id)) = trimmed.split_once(" as ") {
-                get_or_add_state(&mut states, id, Some(label.trim().trim_matches('"')));
+                get_or_add_state(
+                    &mut states,
+                    id.trim(),
+                    Some(label.trim().trim_matches('"')),
+                    Some(line_no),
+                );
             } else {
-                get_or_add_state(&mut states, trimmed, None);
+                get_or_add_state(&mut states, trimmed, None, Some(line_no));
             }
+            // Minimal support for composite-state syntax: ignore the opening brace.
+            continue;
+        }
+
+        if line == "}" {
+            // Minimal support for composite-state blocks.
             continue;
         }
 
@@ -105,9 +148,14 @@ fn parse_state_diagram(source: &str) -> Result<StateDiagram, RenderError> {
                 Some((r, l)) => (r.trim(), l.trim().to_string()),
                 None => (rhs_label.trim(), String::new()),
             };
-            let from = get_or_add_state(&mut states, lhs, None);
-            let to = get_or_add_state(&mut states, rhs, None);
-            transitions.push(Transition { from, to, label });
+            let from = get_or_add_state(&mut states, lhs, None, Some(line_no));
+            let to = get_or_add_state(&mut states, rhs, None, Some(line_no));
+            transitions.push(Transition {
+                from,
+                to,
+                label,
+                source_line: Some(line_no),
+            });
         } else {
             return Err(RenderError::Unsupported(line.to_string()));
         }
@@ -121,14 +169,15 @@ fn parse_state_diagram(source: &str) -> Result<StateDiagram, RenderError> {
         title,
         states,
         transitions,
+        warnings,
     })
 }
 
 fn render_state_svg(
     diagram: &StateDiagram,
     theme: &DiagramTheme,
-    measure_width: Option<&MeasureWidthFn>,
-) -> String {
+    measure_width: Option<&MeasureWidthFn<'_>>,
+) -> StateRenderOutput {
     let padding = 24.0;
     let gap_x = 64.0;
     let box_h = 38.0;
@@ -162,6 +211,7 @@ fn render_state_svg(
     let total_h = cy + box_h / 2.0 + 36.0 + padding;
 
     let mut svg = String::new();
+    let mut elements = Vec::new();
     let _ = writeln!(
         svg,
         r#"<svg xmlns="http://www.w3.org/2000/svg" width="{total_w:.1}" height="{total_h:.1}" viewBox="0 0 {total_w:.1} {total_h:.1}" font-family="{font}">"#,
@@ -191,7 +241,7 @@ fn render_state_svg(
     }
 
     // Transitions
-    for tr in &diagram.transitions {
+    for (i, tr) in diagram.transitions.iter().enumerate() {
         let x1 = centers[tr.from];
         let x2 = centers[tr.to];
         let (sx, ex) = if tr.to > tr.from {
@@ -199,11 +249,24 @@ fn render_state_svg(
         } else {
             (x1 - widths[tr.from] / 2.0, x2 + widths[tr.to] / 2.0)
         };
+        let tr_id = format!("transition-{}", i + 1);
+        let attrs = element_attrs(&tr_id, "transition", tr.source_line);
         let _ = writeln!(
             svg,
-            r#"  <line x1="{sx:.1}" y1="{cy:.1}" x2="{ex:.1}" y2="{cy:.1}" stroke="{accent}" stroke-width="1.5" marker-end="url(#puml-state-arrow)"/>"#,
+            r#"  <line x1="{sx:.1}" y1="{cy:.1}" x2="{ex:.1}" y2="{cy:.1}" stroke="{accent}" stroke-width="1.5" marker-end="url(#puml-state-arrow)"{attrs}/>"#,
             accent = escape_xml(&theme.accent),
         );
+        elements.push(RenderedElement {
+            id: tr_id,
+            kind: "transition".to_string(),
+            source_line: tr.source_line,
+            label: if tr.label.is_empty() {
+                None
+            } else {
+                Some(tr.label.clone())
+            },
+            bounds: Some(line_bounds(sx, cy, ex, cy, 6.0)),
+        });
         if !tr.label.is_empty() {
             let mid = (sx + ex) / 2.0;
             let _ = writeln!(
@@ -218,7 +281,14 @@ fn render_state_svg(
     }
 
     // State nodes
-    for ((state, &w), &cx) in diagram.states.iter().zip(widths.iter()).zip(centers.iter()) {
+    for (i, ((state, &w), &cx)) in diagram
+        .states
+        .iter()
+        .zip(widths.iter())
+        .zip(centers.iter())
+        .enumerate()
+    {
+        let state_id = format!("state-{}", i + 1);
         if state.is_endpoint {
             let _ = writeln!(
                 svg,
@@ -228,12 +298,20 @@ fn render_state_svg(
         } else {
             let x = cx - w / 2.0;
             let y = cy - box_h / 2.0;
+            let attrs = element_attrs(&state_id, "state", state.source_line);
             let _ = writeln!(
                 svg,
-                r#"  <rect x="{x:.1}" y="{y:.1}" width="{w:.1}" height="{box_h:.1}" rx="10" fill="{surface}" stroke="{border}" stroke-width="1.5"/>"#,
+                r#"  <rect x="{x:.1}" y="{y:.1}" width="{w:.1}" height="{box_h:.1}" rx="10" fill="{surface}" stroke="{border}" stroke-width="1.5"{attrs}/>"#,
                 surface = escape_xml(&theme.surface),
                 border = escape_xml(&theme.border),
             );
+            elements.push(RenderedElement {
+                id: state_id,
+                kind: "state".to_string(),
+                source_line: state.source_line,
+                label: Some(state.label.clone()),
+                bounds: Some(rect_bounds(x, y, w, box_h)),
+            });
             let _ = writeln!(
                 svg,
                 r#"  <text x="{cx:.1}" y="{:.1}" text-anchor="middle" font-size="{fs:.1}" font-weight="600" fill="{text}">{label}</text>"#,
@@ -246,5 +324,9 @@ fn render_state_svg(
     }
 
     svg.push_str("</svg>\n");
-    svg
+    StateRenderOutput {
+        svg,
+        elements,
+        view_box: Some(rect_bounds(0.0, 0.0, total_w, total_h)),
+    }
 }

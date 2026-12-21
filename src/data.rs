@@ -13,7 +13,7 @@ pub(crate) fn looks_like_data_diagram(source: &str) -> bool {
 pub(crate) fn render(
     source: &str,
     theme: &DiagramTheme,
-    measure_width: Option<&MeasureWidthFn>,
+    measure_width: Option<&MeasureWidthFn<'_>>,
 ) -> Result<String, RenderError> {
     let is_json = source.trim_start().starts_with("@startjson");
     let label = if is_json { "JSON" } else { "YAML" };

@@ -8,20 +8,22 @@ Zero-dependency, pure-Rust PlantUML to resvg-safe SVG renderer designed for nati
 
 ## Supported Diagram Families
 
-- **Sequence** (`@startuml`, participants, actors, databases, aliases, `->`, `-->`, `<-`, `<--`, self-messages, `note left/right/over`, `alt`/`else`/`opt`/`loop`/`end`)
-- **Class** (`class`, `interface`, `enum`, `abstract class`, fields, methods, relations)
-- **State** (`[*]`, `state ... as ...`, transitions)
-- **Activity** (`start`, `:action;`, `if (...)`, `else`, `endif`, `stop`)
-- **Component / Deployment / Use Case / Object** (`component`, `node`, `cloud`, `usecase`, `object`, edges)
-- **Entity-Relationship (ER)** (`entity`, cardinality relations)
-- **Mindmap & WBS** (`@startmindmap`, `@startwbs`)
-- **Gantt** (`@startgantt`, `lasts N days`, `starts at [...]`)
-- **JSON & YAML** (`@startjson`, `@startyaml`)
+- **Sequence** (`@startuml`): participants/actors/databases/collections with aliases, message arrows (`->`, `-->`, `->>`, `-->>`, `<-`, `<--`, `<<-`, `-x`, `--x`, `<->`), self-messages, `note left/right/over`, frames (`alt`/`else`/`opt`/`loop`/`par`/`break`/`critical`/`group`/`end`)
+- **Class** (`@startuml`): `class`, `interface`, `enum`, `abstract class`, fields/methods blocks, relations (`--`, `-->`, `..>`, `<|--`, `--|>`, `..|>`, `<|..`, `*--`, `o--`)
+- **State** (`@startuml`): `[*]`, `state ... as ...`, transitions (`-->`), minimal composite state blocks (`state "Name" as S { ... }`)
+- **Activity** (`@startuml`): `start`, `:action;`, `if (...) then (...)` / `else`, `endif`, `stop`/`end`
+- **Component / Deployment / Use Case / Object** (`@startuml`): `component`, `node`, `cloud`, `database`, `actor`, `usecase`, `object`, labeled edges
+- **Entity-Relationship (ER)** (`@startuml`): `entity { ... }`, cardinality relations (`||--o{`, `}|..|{`, etc.)
+- **Mindmap & WBS** (`@startmindmap`, `@startwbs`): indented `*` hierarchy
+- **Gantt** (`@startgantt`): tasks, `lasts N days`, `starts at [Task]'s end`
+- **JSON & YAML** (`@startjson`, `@startyaml`): nested object/array visualization
+
+Common `@startuml` directives like `title`, `skinparam`, and `hide` are accepted/ignored where applicable.
 
 ## Usage
 
 ```rust
-use puml_rs::{DiagramTheme, render_to_svg};
+use puml_rs::{render_to_svg, DiagramTheme};
 
 let source = r#"
 @startuml
@@ -31,13 +33,34 @@ Bob --> Alice: Hi!
 "#;
 
 let svg = render_to_svg(source, &DiagramTheme::default(), None)?;
+# Ok::<(), puml_rs::RenderError>(())
 ```
 
 To use a host editor's text measurement (such as GPUI's `SvgRenderer`), pass `Some(&measure_fn)` as the third argument to `render_to_svg`.
 
+### Editor integration API (additive)
+
+For editor integrations (e.g. Zed), `render_with_report` returns SVG plus metadata:
+
+```rust
+use puml_rs::{render_with_report, DiagramTheme};
+
+let report = render_with_report("@startuml\nAlice -> Bob: Hi\n@enduml", &DiagramTheme::default(), None)?;
+// report.svg
+// report.diagram_kind
+// report.warnings
+// report.elements (stable IDs/kind/label/source line/bounds)
+// report.view_box (SVG user-coordinate size for scaling bounds to display pixels)
+# Ok::<(), puml_rs::RenderError>(())
+```
+
+Each reported element with bounds also emits matching `data-puml-id`, `data-puml-kind`, and (when known) `data-puml-line` attributes on its primary SVG shape. Element metadata is populated for sequence, class, state, component/usecase/object, ER, and activity diagrams; mindmap, gantt, and data diagrams currently return no elements.
+
+`render_to_svg` remains unchanged.
+
 ## Examples
 
-See [`examples/all_diagrams.md`](examples/all_diagrams.md) for a ready-to-preview showcase covering all supported diagram families.
+See [`examples/all_diagrams.md`](examples/all_diagrams.md) for a ready-to-preview showcase covering supported diagram families.
 
 ## Development
 

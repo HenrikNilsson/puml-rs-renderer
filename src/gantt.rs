@@ -19,7 +19,7 @@ pub(crate) fn looks_like_gantt(source: &str) -> bool {
 pub(crate) fn render(
     source: &str,
     theme: &DiagramTheme,
-    measure_width: Option<&MeasureWidthFn>,
+    measure_width: Option<&MeasureWidthFn<'_>>,
 ) -> Result<String, RenderError> {
     let mut title: Option<String> = None;
     let mut tasks: Vec<Task> = Vec::new();

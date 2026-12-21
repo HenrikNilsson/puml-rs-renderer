@@ -2,21 +2,28 @@
 
 use std::fmt::Write as _;
 
-use crate::svg::{escape_xml, estimate_width};
-use crate::{DiagramTheme, MeasureWidthFn, RenderError, TextStyle};
+use crate::svg::{element_attrs, escape_xml, estimate_width, rect_bounds};
+use crate::{DiagramTheme, MeasureWidthFn, RenderError, RenderWarning, RenderedElement, TextStyle};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ActivityNode {
-    Start,
-    Stop,
-    Action(String),
-    Decision(String),
+    Start(usize),
+    Stop(usize),
+    Action(String, usize),
+    Decision(String, usize),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ActivityDiagram {
     title: Option<String>,
     nodes: Vec<ActivityNode>,
+    warnings: Vec<RenderWarning>,
+}
+
+struct ActivityRenderOutput {
+    svg: String,
+    elements: Vec<RenderedElement>,
+    view_box: Option<crate::SvgRect>,
 }
 
 pub(crate) fn looks_like_activity_diagram(source: &str) -> bool {
@@ -41,29 +48,49 @@ pub(crate) fn looks_like_activity_diagram(source: &str) -> bool {
     false
 }
 
-pub(crate) fn render(
+pub(crate) fn render_with_report(
     source: &str,
     theme: &DiagramTheme,
-    measure_width: Option<&MeasureWidthFn>,
-) -> Result<String, RenderError> {
+    measure_width: Option<&MeasureWidthFn<'_>>,
+) -> Result<crate::RenderReport, RenderError> {
     let diagram = parse_activity_diagram(source)?;
-    Ok(render_activity_svg(&diagram, theme, measure_width))
+    let warnings = diagram.warnings.clone();
+    let out = render_activity_svg(&diagram, theme, measure_width);
+    Ok(crate::RenderReport {
+        svg: out.svg,
+        diagram_kind: crate::DiagramKind::Activity,
+        warnings,
+        elements: out.elements,
+        view_box: out.view_box,
+    })
 }
 
 fn parse_activity_diagram(source: &str) -> Result<ActivityDiagram, RenderError> {
     let mut title: Option<String> = None;
     let mut nodes: Vec<ActivityNode> = Vec::new();
+    let mut warnings: Vec<RenderWarning> = Vec::new();
 
-    for raw_line in source.lines() {
+    for (line_no0, raw_line) in source.lines().enumerate() {
+        let line_no = line_no0 + 1;
         let line = raw_line.trim();
-        if line.is_empty()
-            || line.starts_with('\'')
-            || line.starts_with("@startuml")
-            || line.starts_with("@enduml")
-            || line.starts_with("skinparam ")
-            || line == "endif"
-            || line.starts_with("else")
-        {
+        if line.is_empty() || line.starts_with('\'') {
+            continue;
+        }
+        if line.starts_with("@startuml") || line.starts_with("@enduml") {
+            continue;
+        }
+        if line.starts_with("skinparam ") {
+            warnings.push(RenderWarning {
+                message: "skinparam lines are ignored by the built-in renderer".to_string(),
+                source_line: Some(line_no),
+            });
+            continue;
+        }
+        if line == "endif" || line.starts_with("else") {
+            warnings.push(RenderWarning {
+                message: "activity branches are flattened in this renderer".to_string(),
+                source_line: Some(line_no),
+            });
             continue;
         }
 
@@ -73,17 +100,17 @@ fn parse_activity_diagram(source: &str) -> Result<ActivityDiagram, RenderError> 
         }
 
         if line == "start" {
-            nodes.push(ActivityNode::Start);
+            nodes.push(ActivityNode::Start(line_no));
         } else if line == "stop" || line == "end" {
-            nodes.push(ActivityNode::Stop);
+            nodes.push(ActivityNode::Stop(line_no));
         } else if let Some(inner) = line.strip_prefix(':').and_then(|s| s.strip_suffix(';')) {
-            nodes.push(ActivityNode::Action(inner.trim().to_string()));
+            nodes.push(ActivityNode::Action(inner.trim().to_string(), line_no));
         } else if let Some(rest) = line.strip_prefix("if (") {
             let cond = rest
                 .split_once(')')
                 .map(|(c, _)| c.trim())
                 .unwrap_or(rest.trim());
-            nodes.push(ActivityNode::Decision(cond.to_string()));
+            nodes.push(ActivityNode::Decision(cond.to_string(), line_no));
         } else {
             return Err(RenderError::Unsupported(line.to_string()));
         }
@@ -93,14 +120,18 @@ fn parse_activity_diagram(source: &str) -> Result<ActivityDiagram, RenderError> 
         return Err(RenderError::Empty);
     }
 
-    Ok(ActivityDiagram { title, nodes })
+    Ok(ActivityDiagram {
+        title,
+        nodes,
+        warnings,
+    })
 }
 
 fn render_activity_svg(
     diagram: &ActivityDiagram,
     theme: &DiagramTheme,
-    measure_width: Option<&MeasureWidthFn>,
-) -> String {
+    measure_width: Option<&MeasureWidthFn<'_>>,
+) -> ActivityRenderOutput {
     let padding = 24.0;
     let gap_y = 26.0;
     let action_h = 34.0;
@@ -116,13 +147,13 @@ fn render_activity_svg(
     let mut max_w = 180.0_f64;
     for node in &diagram.nodes {
         match node {
-            ActivityNode::Action(label) => {
+            ActivityNode::Action(label, _) => {
                 max_w = max_w.max(estimate_width(label, &normal_style, measure_width) + 40.0);
             }
-            ActivityNode::Decision(label) => {
+            ActivityNode::Decision(label, _) => {
                 max_w = max_w.max(estimate_width(label, &normal_style, measure_width) + 64.0);
             }
-            ActivityNode::Start | ActivityNode::Stop => {}
+            ActivityNode::Start(_) | ActivityNode::Stop(_) => {}
         }
     }
 
@@ -134,9 +165,9 @@ fn render_activity_svg(
         .enumerate()
         .map(|(i, node)| {
             let h = match node {
-                ActivityNode::Start | ActivityNode::Stop => 24.0,
-                ActivityNode::Action(_) => action_h,
-                ActivityNode::Decision(_) => decision_h,
+                ActivityNode::Start(_) | ActivityNode::Stop(_) => 24.0,
+                ActivityNode::Action(_, _) => action_h,
+                ActivityNode::Decision(_, _) => decision_h,
             };
             if i + 1 < diagram.nodes.len() {
                 h + gap_y
@@ -148,6 +179,7 @@ fn render_activity_svg(
     let total_h = padding + title_h + content_h + padding;
 
     let mut svg = String::new();
+    let mut elements = Vec::new();
     let _ = writeln!(
         svg,
         r#"<svg xmlns="http://www.w3.org/2000/svg" width="{total_w:.1}" height="{total_h:.1}" viewBox="0 0 {total_w:.1} {total_h:.1}" font-family="{font}">"#,
@@ -177,20 +209,30 @@ fn render_activity_svg(
 
     let mut y = padding + title_h;
     for (i, node) in diagram.nodes.iter().enumerate() {
+        let node_id = format!("node-{}", i + 1);
         let h = match node {
-            ActivityNode::Start => {
+            ActivityNode::Start(source_line) => {
+                let attrs = element_attrs(&node_id, "start", Some(*source_line));
                 let _ = writeln!(
                     svg,
-                    r#"  <circle cx="{cx:.1}" cy="{:.1}" r="10" fill="{text}"/>"#,
+                    r#"  <circle cx="{cx:.1}" cy="{:.1}" r="10" fill="{text}"{attrs}/>"#,
                     y + 12.0,
                     text = escape_xml(&theme.text),
                 );
+                elements.push(RenderedElement {
+                    id: node_id,
+                    kind: "start".to_string(),
+                    source_line: Some(*source_line),
+                    label: None,
+                    bounds: Some(rect_bounds(cx - 10.0, y + 2.0, 20.0, 20.0)),
+                });
                 24.0
             }
-            ActivityNode::Stop => {
+            ActivityNode::Stop(source_line) => {
+                let attrs = element_attrs(&node_id, "stop", Some(*source_line));
                 let _ = writeln!(
                     svg,
-                    r#"  <circle cx="{cx:.1}" cy="{:.1}" r="11" fill="none" stroke="{text}" stroke-width="2"/>"#,
+                    r#"  <circle cx="{cx:.1}" cy="{:.1}" r="11" fill="none" stroke="{text}" stroke-width="2"{attrs}/>"#,
                     y + 12.0,
                     text = escape_xml(&theme.text),
                 );
@@ -200,17 +242,32 @@ fn render_activity_svg(
                     y + 12.0,
                     text = escape_xml(&theme.text),
                 );
+                elements.push(RenderedElement {
+                    id: node_id,
+                    kind: "stop".to_string(),
+                    source_line: Some(*source_line),
+                    label: None,
+                    bounds: Some(rect_bounds(cx - 11.0, y + 1.0, 22.0, 22.0)),
+                });
                 24.0
             }
-            ActivityNode::Action(label) => {
+            ActivityNode::Action(label, source_line) => {
                 let w = estimate_width(label, &normal_style, measure_width).max(80.0) + 32.0;
                 let x = cx - w / 2.0;
+                let attrs = element_attrs(&node_id, "action", Some(*source_line));
                 let _ = writeln!(
                     svg,
-                    r#"  <rect x="{x:.1}" y="{y:.1}" width="{w:.1}" height="{action_h:.1}" rx="12" fill="{surface}" stroke="{border}" stroke-width="1.5"/>"#,
+                    r#"  <rect x="{x:.1}" y="{y:.1}" width="{w:.1}" height="{action_h:.1}" rx="12" fill="{surface}" stroke="{border}" stroke-width="1.5"{attrs}/>"#,
                     surface = escape_xml(&theme.surface),
                     border = escape_xml(&theme.border),
                 );
+                elements.push(RenderedElement {
+                    id: node_id,
+                    kind: "action".to_string(),
+                    source_line: Some(*source_line),
+                    label: Some(label.clone()),
+                    bounds: Some(rect_bounds(x, y, w, action_h)),
+                });
                 let _ = writeln!(
                     svg,
                     r#"  <text x="{cx:.1}" y="{:.1}" text-anchor="middle" font-size="{fs:.1}" fill="{text}">{label}</text>"#,
@@ -221,20 +278,28 @@ fn render_activity_svg(
                 );
                 action_h
             }
-            ActivityNode::Decision(label) => {
+            ActivityNode::Decision(label, source_line) => {
                 let hw =
                     (estimate_width(label, &normal_style, measure_width) / 2.0 + 26.0).max(52.0);
                 let hh = decision_h / 2.0;
                 let my = y + hh;
+                let attrs = element_attrs(&node_id, "decision", Some(*source_line));
                 let _ = writeln!(
                     svg,
-                    r#"  <polygon points="{cx:.1},{y:.1} {:.1},{my:.1} {cx:.1},{:.1} {:.1},{my:.1}" fill="{container}" stroke="{border}" stroke-width="1.5"/>"#,
+                    r#"  <polygon points="{cx:.1},{y:.1} {:.1},{my:.1} {cx:.1},{:.1} {:.1},{my:.1}" fill="{container}" stroke="{border}" stroke-width="1.5"{attrs}/>"#,
                     cx + hw,
                     y + decision_h,
                     cx - hw,
                     container = escape_xml(&theme.container),
                     border = escape_xml(&theme.border),
                 );
+                elements.push(RenderedElement {
+                    id: node_id,
+                    kind: "decision".to_string(),
+                    source_line: Some(*source_line),
+                    label: Some(label.clone()),
+                    bounds: Some(rect_bounds(cx - hw, y, hw * 2.0, decision_h)),
+                });
                 let _ = writeln!(
                     svg,
                     r#"  <text x="{cx:.1}" y="{:.1}" text-anchor="middle" font-size="{fs:.1}" fill="{text}">{label}</text>"#,
@@ -260,5 +325,9 @@ fn render_activity_svg(
     }
 
     svg.push_str("</svg>\n");
-    svg
+    ActivityRenderOutput {
+        svg,
+        elements,
+        view_box: Some(rect_bounds(0.0, 0.0, total_w, total_h)),
+    }
 }

@@ -2,8 +2,10 @@
 
 use std::fmt::Write as _;
 
-use crate::svg::{clip_line_to_rect, escape_xml, estimate_width};
-use crate::{DiagramTheme, MeasureWidthFn, RenderError, TextStyle};
+use crate::svg::{
+    clip_line_to_rect, element_attrs, escape_xml, estimate_width, line_bounds, rect_bounds,
+};
+use crate::{DiagramTheme, MeasureWidthFn, RenderError, RenderWarning, TextStyle};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ClassKind {
@@ -19,6 +21,7 @@ struct ClassNode {
     kind: ClassKind,
     fields: Vec<String>,
     methods: Vec<String>,
+    source_line: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -27,6 +30,7 @@ struct Relation {
     to: usize,
     label: String,
     dashed: bool,
+    source_line: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -37,6 +41,9 @@ pub(crate) struct ClassDiagram {
 }
 
 pub(crate) fn looks_like_class_diagram(source: &str) -> bool {
+    let mut has_type_decl = false;
+    let mut has_relation = false;
+
     for raw in source.lines() {
         let line = raw.trim();
         if line.is_empty()
@@ -44,36 +51,80 @@ pub(crate) fn looks_like_class_diagram(source: &str) -> bool {
             || line.starts_with("@startuml")
             || line.starts_with("@enduml")
             || line.starts_with("title ")
+            || line.starts_with("skinparam ")
+            || line.starts_with("hide ")
+            || line.starts_with("package ")
+            || line.starts_with("namespace ")
         {
             continue;
         }
+
         if line.starts_with("class ")
             || line.starts_with("interface ")
             || line.starts_with("enum ")
             || line.starts_with("abstract class ")
-            || line.contains("<|--")
-            || line.contains("--|>")
-            || line.contains("*--")
-            || line.contains("o--")
         {
-            return true;
+            has_type_decl = true;
+        }
+
+        let looks_like_er_cardinality = line.contains("||")
+            || line.contains("}o")
+            || line.contains("o{")
+            || line.contains("}|")
+            || line.contains("|{")
+            || line.contains("}o")
+            || line.contains("{o");
+        if !looks_like_er_cardinality
+            && (line.contains("<|--")
+                || line.contains("--|>")
+                || line.contains("*--")
+                || line.contains("o--")
+                || line.contains("..|>")
+                || line.contains("<|..")
+                || line.contains("--o")
+                || line.contains("--*"))
+        {
+            // Heuristic: class-specific relation operators (not plain `-->` arrows).
+            has_relation = true;
         }
     }
-    false
+
+    has_type_decl || has_relation
 }
 
-pub(crate) fn render(
+pub(crate) fn render_with_report(
     source: &str,
     theme: &DiagramTheme,
-    measure_width: Option<&MeasureWidthFn>,
-) -> Result<String, RenderError> {
-    let diagram = parse_class_diagram(source)?;
-    Ok(render_class_svg(&diagram, theme, measure_width))
+    measure_width: Option<&MeasureWidthFn<'_>>,
+) -> Result<crate::RenderReport, RenderError> {
+    let (diagram, warnings) = parse_class_diagram(source)?;
+    let out = render_class_svg(&diagram, theme, measure_width);
+    Ok(crate::RenderReport {
+        svg: out.svg,
+        diagram_kind: crate::DiagramKind::Class,
+        warnings,
+        elements: out.elements,
+        view_box: out.view_box,
+    })
 }
 
-fn get_or_add_class(classes: &mut Vec<ClassNode>, name: &str, kind: ClassKind) -> usize {
+struct ClassRenderOutput {
+    svg: String,
+    elements: Vec<crate::RenderedElement>,
+    view_box: Option<crate::SvgRect>,
+}
+
+fn get_or_add_class(
+    classes: &mut Vec<ClassNode>,
+    name: &str,
+    kind: ClassKind,
+    source_line: Option<usize>,
+) -> usize {
     let name = name.trim().trim_matches('"');
     if let Some(idx) = classes.iter().position(|c| c.name == name) {
+        if classes[idx].source_line.is_none() {
+            classes[idx].source_line = source_line;
+        }
         idx
     } else {
         let idx = classes.len();
@@ -82,25 +133,37 @@ fn get_or_add_class(classes: &mut Vec<ClassNode>, name: &str, kind: ClassKind) -
             kind,
             fields: Vec::new(),
             methods: Vec::new(),
+            source_line,
         });
         idx
     }
 }
 
-fn parse_class_diagram(source: &str) -> Result<ClassDiagram, RenderError> {
+fn parse_class_diagram(source: &str) -> Result<(ClassDiagram, Vec<RenderWarning>), RenderError> {
     let mut title: Option<String> = None;
     let mut classes: Vec<ClassNode> = Vec::new();
     let mut relations: Vec<Relation> = Vec::new();
     let mut current: Option<usize> = None;
+    let mut warnings: Vec<RenderWarning> = Vec::new();
 
-    for raw_line in source.lines() {
+    for (line_no0, raw_line) in source.lines().enumerate() {
+        let line_no = line_no0 + 1;
         let line = raw_line.trim();
-        if line.is_empty()
-            || line.starts_with('\'')
-            || line.starts_with("@startuml")
-            || line.starts_with("@enduml")
-            || line.starts_with("skinparam ")
+        if line.is_empty() || line.starts_with('\'') {
+            continue;
+        }
+        if line.starts_with("@startuml") || line.starts_with("@enduml") {
+            continue;
+        }
+        if line.starts_with("skinparam ")
+            || line.starts_with("hide ")
+            || line.starts_with("package ")
+            || line.starts_with("namespace ")
         {
+            warnings.push(RenderWarning {
+                message: "class diagram grouping/style lines are ignored".to_string(),
+                source_line: Some(line_no),
+            });
             continue;
         }
 
@@ -123,7 +186,7 @@ fn parse_class_diagram(source: &str) -> Result<ClassDiagram, RenderError> {
         if let Some((kind, rest)) = parse_class_header(line) {
             let opens_block = rest.ends_with('{');
             let name = rest.trim_end_matches('{').trim();
-            let idx = get_or_add_class(&mut classes, name, kind);
+            let idx = get_or_add_class(&mut classes, name, kind, Some(line_no));
             if opens_block {
                 current = Some(idx);
             }
@@ -135,13 +198,14 @@ fn parse_class_diagram(source: &str) -> Result<ClassDiagram, RenderError> {
                 Some((r, l)) => (r.trim(), l.trim().to_string()),
                 None => (rhs_label.trim(), String::new()),
             };
-            let from = get_or_add_class(&mut classes, lhs, ClassKind::Class);
-            let to = get_or_add_class(&mut classes, rhs, ClassKind::Class);
+            let from = get_or_add_class(&mut classes, lhs, ClassKind::Class, Some(line_no));
+            let to = get_or_add_class(&mut classes, rhs, ClassKind::Class, Some(line_no));
             relations.push(Relation {
                 from,
                 to,
                 label,
                 dashed,
+                source_line: Some(line_no),
             });
         } else {
             return Err(RenderError::Unsupported(line.to_string()));
@@ -152,11 +216,14 @@ fn parse_class_diagram(source: &str) -> Result<ClassDiagram, RenderError> {
         return Err(RenderError::Empty);
     }
 
-    Ok(ClassDiagram {
-        title,
-        classes,
-        relations,
-    })
+    Ok((
+        ClassDiagram {
+            title,
+            classes,
+            relations,
+        },
+        warnings,
+    ))
 }
 
 fn parse_class_header(line: &str) -> Option<(ClassKind, &str)> {
@@ -195,8 +262,8 @@ fn split_relation(line: &str) -> Option<(&str, &str, bool)> {
 fn render_class_svg(
     diagram: &ClassDiagram,
     theme: &DiagramTheme,
-    measure_width: Option<&MeasureWidthFn>,
-) -> String {
+    measure_width: Option<&MeasureWidthFn<'_>>,
+) -> ClassRenderOutput {
     let padding = 24.0;
     let gap_x = 48.0;
     let gap_y = 40.0;
@@ -255,6 +322,7 @@ fn render_class_svg(
     let total_h = cur_y + row_max_h + padding;
 
     let mut svg = String::new();
+    let mut elements: Vec<crate::RenderedElement> = Vec::new();
     let _ = writeln!(
         svg,
         r#"<svg xmlns="http://www.w3.org/2000/svg" width="{total_w:.1}" height="{total_h:.1}" viewBox="0 0 {total_w:.1} {total_h:.1}" font-family="{font}">"#,
@@ -298,11 +366,27 @@ fn render_class_svg(
         } else {
             ""
         };
+        let rel_id = format!(
+            "relation-{}",
+            elements.iter().filter(|e| e.kind == "relation").count() + 1
+        );
+        let attrs = element_attrs(&rel_id, "relation", rel.source_line);
         let _ = writeln!(
             svg,
-            r#"  <line x1="{sx:.1}" y1="{sy:.1}" x2="{ex:.1}" y2="{ey:.1}" stroke="{accent}" stroke-width="1.4"{dash} marker-end="url(#puml-rel)"/>"#,
+            r#"  <line x1="{sx:.1}" y1="{sy:.1}" x2="{ex:.1}" y2="{ey:.1}" stroke="{accent}" stroke-width="1.4"{dash} marker-end="url(#puml-rel)"{attrs}/>"#,
             accent = escape_xml(&theme.accent),
         );
+        elements.push(crate::RenderedElement {
+            id: rel_id,
+            kind: "relation".to_string(),
+            source_line: rel.source_line,
+            label: if rel.label.is_empty() {
+                None
+            } else {
+                Some(rel.label.clone())
+            },
+            bounds: Some(line_bounds(sx, sy, ex, ey, 6.0)),
+        });
         if !rel.label.is_empty() {
             let mx = (sx + ex) / 2.0;
             let my = (sy + ey) / 2.0 - 4.0;
@@ -317,19 +401,29 @@ fn render_class_svg(
     }
 
     // Class boxes
-    for (((cls, &(x, y)), &w), &h) in diagram
+    for (i, (((cls, &(x, y)), &w), &h)) in diagram
         .classes
         .iter()
         .zip(positions.iter())
         .zip(widths.iter())
         .zip(heights.iter())
+        .enumerate()
     {
+        let cls_id = format!("class-{}", i + 1);
+        let attrs = element_attrs(&cls_id, "class", cls.source_line);
         let _ = writeln!(
             svg,
-            r#"  <rect x="{x:.1}" y="{y:.1}" width="{w:.1}" height="{h:.1}" rx="4" fill="{surface}" stroke="{border}" stroke-width="1.5"/>"#,
+            r#"  <rect x="{x:.1}" y="{y:.1}" width="{w:.1}" height="{h:.1}" rx="4" fill="{surface}" stroke="{border}" stroke-width="1.5"{attrs}/>"#,
             surface = escape_xml(&theme.surface),
             border = escape_xml(&theme.border),
         );
+        elements.push(crate::RenderedElement {
+            id: cls_id,
+            kind: "class".to_string(),
+            source_line: cls.source_line,
+            label: Some(cls.name.clone()),
+            bounds: Some(rect_bounds(x, y, w, h)),
+        });
         let _ = writeln!(
             svg,
             r#"  <line x1="{x:.1}" y1="{:.1}" x2="{:.1}" y2="{:.1}" stroke="{border}" stroke-width="1.1"/>"#,
@@ -389,5 +483,9 @@ fn render_class_svg(
     }
 
     svg.push_str("</svg>\n");
-    svg
+    ClassRenderOutput {
+        svg,
+        elements,
+        view_box: Some(rect_bounds(0.0, 0.0, total_w, total_h)),
+    }
 }

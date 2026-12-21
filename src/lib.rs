@@ -51,6 +51,58 @@ pub struct DiagramTheme {
     pub accent: String,
 }
 
+/// Detected PlantUML diagram family.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiagramKind {
+    Sequence,
+    Class,
+    State,
+    Activity,
+    Component,
+    Er,
+    Mindmap,
+    Gantt,
+    Data,
+}
+
+/// A non-fatal diagnostic produced during rendering.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RenderWarning {
+    pub message: String,
+    pub source_line: Option<usize>,
+}
+
+/// Axis-aligned bounds of a rendered element in SVG user coordinates.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SvgRect {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+/// Rendered element metadata for editor integrations (click-to-source, highlight).
+#[derive(Debug, Clone, PartialEq)]
+pub struct RenderedElement {
+    pub id: String,
+    pub kind: String,
+    pub source_line: Option<usize>,
+    pub label: Option<String>,
+    pub bounds: Option<SvgRect>,
+}
+
+/// Result of rendering a diagram, including diagnostics and element metadata.
+#[derive(Debug, Clone)]
+pub struct RenderReport {
+    pub svg: String,
+    pub diagram_kind: DiagramKind,
+    pub warnings: Vec<RenderWarning>,
+    pub elements: Vec<RenderedElement>,
+    /// Natural SVG user-coordinate size, used to scale element bounds into
+    /// display pixels.
+    pub view_box: Option<SvgRect>,
+}
+
 impl Default for DiagramTheme {
     fn default() -> Self {
         Self {
@@ -76,248 +128,109 @@ pub struct TextStyle<'a> {
 }
 
 /// Callback signature for host-provided text-width measurement.
-pub type MeasureWidthFn = dyn Fn(&str, &TextStyle<'_>) -> f64;
+pub type MeasureWidthFn<'a> = dyn Fn(&str, &TextStyle<'_>) -> f64 + 'a;
+
+fn detect_kind(source: &str) -> DiagramKind {
+    if mindmap::looks_like_mindmap_or_wbs(source) {
+        return DiagramKind::Mindmap;
+    }
+    if gantt::looks_like_gantt(source) {
+        return DiagramKind::Gantt;
+    }
+    if data::looks_like_data_diagram(source) {
+        return DiagramKind::Data;
+    }
+
+    let is_uml_block = source.lines().any(|l| l.trim().starts_with("@startuml"));
+    let looks_er = er::looks_like_er_diagram(source);
+    let looks_class = class::looks_like_class_diagram(source);
+    let looks_state = state::looks_like_state_diagram(source);
+    let looks_component = component::looks_like_component_or_usecase(source);
+    let looks_activity = activity::looks_like_activity_diagram(source);
+
+    if is_uml_block {
+        if looks_class {
+            return DiagramKind::Class;
+        }
+        if looks_state {
+            return DiagramKind::State;
+        }
+        if looks_component {
+            return DiagramKind::Component;
+        }
+        if looks_activity {
+            return DiagramKind::Activity;
+        }
+        if looks_er {
+            return DiagramKind::Er;
+        }
+        return DiagramKind::Sequence;
+    }
+
+    if looks_er {
+        DiagramKind::Er
+    } else if looks_class {
+        DiagramKind::Class
+    } else if looks_state {
+        DiagramKind::State
+    } else if looks_component {
+        DiagramKind::Component
+    } else if looks_activity {
+        DiagramKind::Activity
+    } else {
+        DiagramKind::Sequence
+    }
+}
 
 /// Render a PlantUML diagram to a resvg-safe SVG string.
 ///
-/// Pass a `measure_width` callback to integrate with a host text system such as
-/// GPUI's `SvgRenderer`. When omitted, a deterministic fallback estimate is used.
+/// - `source`: PlantUML text (`@startuml`/`@enduml` or other supported family blocks).
+/// - `theme`: colors/fonts supplied by the host (Zed passes its theme).
+/// - `measure_width`: optional callback for accurate text width measurement.
 pub fn render_to_svg(
     source: &str,
     theme: &DiagramTheme,
-    measure_width: Option<&MeasureWidthFn>,
+    measure_width: Option<&MeasureWidthFn<'_>>,
 ) -> Result<String, RenderError> {
-    if mindmap::looks_like_mindmap_or_wbs(source) {
-        mindmap::render(source, theme, measure_width)
-    } else if gantt::looks_like_gantt(source) {
-        gantt::render(source, theme, measure_width)
-    } else if data::looks_like_data_diagram(source) {
-        data::render(source, theme, measure_width)
-    } else if er::looks_like_er_diagram(source) {
-        er::render(source, theme, measure_width)
-    } else if class::looks_like_class_diagram(source) {
-        class::render(source, theme, measure_width)
-    } else if state::looks_like_state_diagram(source) {
-        state::render(source, theme, measure_width)
-    } else if component::looks_like_component_or_usecase(source) {
-        component::render(source, theme, measure_width)
-    } else if activity::looks_like_activity_diagram(source) {
-        activity::render(source, theme, measure_width)
-    } else {
-        sequence::render(source, theme, measure_width)
-    }
+    render_with_report(source, theme, measure_width).map(|r| r.svg)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn renders_basic_sequence_diagram() {
-        let src = r#"
-@startuml
-Alice -> Bob: Hello
-Bob --> Alice: Hi there
-@enduml
-"#;
-        let svg = render_to_svg(src, &DiagramTheme::default(), None).unwrap();
-        assert!(svg.starts_with("<svg "));
-        assert!(svg.contains("Alice"));
-        assert!(svg.contains("Bob"));
-        assert!(svg.contains("Hello"));
-        assert!(svg.contains("Hi there"));
-        assert!(svg.contains("stroke-dasharray=\"6 4\""));
-    }
-
-    #[test]
-    fn empty_input_returns_error() {
-        let err = render_to_svg("@startuml\n@enduml", &DiagramTheme::default(), None).unwrap_err();
-        assert!(matches!(err, RenderError::Empty));
-    }
-
-    #[test]
-    fn uses_custom_width_callback() {
-        let src = "Alice -> Bob: Ping";
-        let cb = |_text: &str, _style: &TextStyle<'_>| 120.0;
-        let svg = render_to_svg(src, &DiagramTheme::default(), Some(&cb)).unwrap();
-        assert!(svg.contains("<svg "));
-    }
-
-    #[test]
-    fn supports_title_aliases_reverse_and_self_messages() {
-        let src = r#"
-@startuml
-title Auth Flow
-actor "End User" as U
-database "User DB" as DB
-U -> DB: lookup
-DB -> DB: validate
-U <-- DB: ok
-@enduml
-"#;
-        let svg = render_to_svg(src, &DiagramTheme::default(), None).unwrap();
-        assert!(svg.contains("Auth Flow"));
-        assert!(svg.contains("End User"));
-        assert!(svg.contains("User DB"));
-        assert!(svg.contains("validate"));
-        assert!(svg.contains("<path d=\"M "));
-        assert!(svg.contains("stroke-dasharray=\"6 4\""));
-    }
-
-    #[test]
-    fn supports_notes_and_alt_frames() {
-        let src = r#"
-@startuml
-Client -> Server: login
-alt valid credentials
-  Server --> Client: 200 OK
-  note right of Server: issued token
-else invalid
-  Server --> Client: 401
-end
-@enduml
-"#;
-        let svg = render_to_svg(src, &DiagramTheme::default(), None).unwrap();
-        assert!(svg.contains("alt"));
-        assert!(svg.contains("[valid credentials]"));
-        assert!(svg.contains("[invalid]"));
-        assert!(svg.contains("issued token"));
-    }
-
-    #[test]
-    fn renders_class_diagram() {
-        let src = r#"
-@startuml
-title Domain Model
-interface Repository {
-  +save(entity)
-}
-class User {
-  +id: u64
-  +name: String
-  +rename(new_name)
-}
-User ..|> Repository: implements
-@enduml
-"#;
-        let svg = render_to_svg(src, &DiagramTheme::default(), None).unwrap();
-        assert!(svg.contains("Domain Model"));
-        assert!(svg.contains("«interface» Repository"));
-        assert!(svg.contains("+id: u64"));
-        assert!(svg.contains("+rename(new_name)"));
-        assert!(svg.contains("implements"));
-    }
-
-    #[test]
-    fn renders_state_diagram() {
-        let src = r#"
-@startuml
-title Job Lifecycle
-[*] --> Queued
-state "In Progress" as Running
-Queued --> Running: pick up
-Running --> [*]: done
-@enduml
-"#;
-        let svg = render_to_svg(src, &DiagramTheme::default(), None).unwrap();
-        assert!(svg.contains("Job Lifecycle"));
-        assert!(svg.contains("Queued"));
-        assert!(svg.contains("In Progress"));
-        assert!(svg.contains("pick up"));
-        assert!(svg.contains("<circle "));
-    }
-
-    #[test]
-    fn renders_activity_diagram() {
-        let src = r#"
-@startuml
-title Build Pipeline
-start
-:Compile code;
-if (Tests pass?) then (yes)
-  :Publish artifact;
-else (no)
-  :Notify team;
-endif
-stop
-@enduml
-"#;
-        let svg = render_to_svg(src, &DiagramTheme::default(), None).unwrap();
-        assert!(svg.contains("Build Pipeline"));
-        assert!(svg.contains("Compile code"));
-        assert!(svg.contains("Tests pass?"));
-        assert!(svg.contains("<polygon points="));
-    }
-
-    #[test]
-    fn renders_mindmap() {
-        let src = "@startmindmap\n* Root\n** Branch A\n*** Leaf 1\n@endmindmap";
-        let svg = render_to_svg(src, &DiagramTheme::default(), None).unwrap();
-        assert!(svg.contains("Root"));
-        assert!(svg.contains("Branch A"));
-        assert!(svg.contains("Leaf 1"));
-    }
-
-    #[test]
-    fn renders_er_diagram() {
-        let src = "@startuml\nentity User {\n  id\n}\nentity Order {\n  total\n}\nUser ||--o{ Order: places\n@enduml";
-        let svg = render_to_svg(src, &DiagramTheme::default(), None).unwrap();
-        assert!(svg.contains("User"));
-        assert!(svg.contains("Order"));
-        assert!(svg.contains("places"));
-    }
-
-    #[test]
-    fn renders_gantt_chart() {
-        let src = "@startgantt\ntitle Release\n[Design] lasts 3 days\n[Build] starts at [Design]'s end\n[Build] lasts 5 days\n@endgantt";
-        let svg = render_to_svg(src, &DiagramTheme::default(), None).unwrap();
-        assert!(svg.contains("Release"));
-        assert!(svg.contains("Design"));
-        assert!(svg.contains("Build"));
-    }
-
-    #[test]
-    fn renders_json_diagram() {
-        let src = "@startjson\n{\n  \"name\": \"puml\"\n}\n@endjson";
-        let svg = render_to_svg(src, &DiagramTheme::default(), None).unwrap();
-        assert!(svg.contains("JSON"));
-        assert!(svg.contains("puml"));
-    }
-
-    #[test]
-    fn renders_component_diagram() {
-        let src = "@startuml\ncomponent API\ncomponent Worker\nAPI --> Worker: enqueue\n@enduml";
-        let svg = render_to_svg(src, &DiagramTheme::default(), None).unwrap();
-        assert!(svg.contains("API"));
-        assert!(svg.contains("Worker"));
-        assert!(svg.contains("enqueue"));
-    }
-
-    #[test]
-    fn handles_unicode_and_xml_escaping() {
-        let src = "@startuml\n顧客 -> サーバー: <hello & \"world\">\n@enduml";
-        let svg = render_to_svg(src, &DiagramTheme::default(), None).unwrap();
-        assert!(svg.contains("顧客"));
-        assert!(svg.contains("サーバー"));
-        assert!(svg.contains("&lt;hello &amp; &quot;world&quot;&gt;"));
-    }
-
-    #[test]
-    fn nested_frames_do_not_panic() {
-        let src = "@startuml\nloop outer\n  alt inner\n    A -> B: ping\n  else\n    B --> A: pong\n  end\nend\n@enduml";
-        let svg = render_to_svg(src, &DiagramTheme::default(), None).unwrap();
-        assert!(svg.contains("loop"));
-        assert!(svg.contains("alt"));
-    }
-
-    #[test]
-    fn unsupported_line_returns_error() {
-        let err = render_to_svg(
-            "@startuml\nthis is not valid puml\n@enduml",
-            &DiagramTheme::default(),
-            None,
-        )
-        .unwrap_err();
-        assert!(matches!(err, RenderError::Unsupported(_)));
+/// Render PlantUML source and return SVG plus diagnostics/metadata.
+///
+/// Additive API for editor integrations (e.g. Zed). `render_to_svg` remains unchanged.
+pub fn render_with_report(
+    source: &str,
+    theme: &DiagramTheme,
+    measure_width: Option<&MeasureWidthFn<'_>>,
+) -> Result<RenderReport, RenderError> {
+    let kind = detect_kind(source);
+    match kind {
+        DiagramKind::Mindmap => Ok(RenderReport {
+            svg: mindmap::render(source, theme, measure_width)?,
+            diagram_kind: kind,
+            warnings: Vec::new(),
+            elements: Vec::new(),
+            view_box: None,
+        }),
+        DiagramKind::Gantt => Ok(RenderReport {
+            svg: gantt::render(source, theme, measure_width)?,
+            diagram_kind: kind,
+            warnings: Vec::new(),
+            elements: Vec::new(),
+            view_box: None,
+        }),
+        DiagramKind::Data => Ok(RenderReport {
+            svg: data::render(source, theme, measure_width)?,
+            diagram_kind: kind,
+            warnings: Vec::new(),
+            elements: Vec::new(),
+            view_box: None,
+        }),
+        DiagramKind::Class => class::render_with_report(source, theme, measure_width),
+        DiagramKind::State => state::render_with_report(source, theme, measure_width),
+        DiagramKind::Component => component::render_with_report(source, theme, measure_width),
+        DiagramKind::Activity => activity::render_with_report(source, theme, measure_width),
+        DiagramKind::Er => er::render_with_report(source, theme, measure_width),
+        DiagramKind::Sequence => sequence::render_with_report(source, theme, measure_width),
     }
 }

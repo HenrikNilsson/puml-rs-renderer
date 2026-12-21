@@ -2,13 +2,15 @@
 
 use std::fmt::Write as _;
 
-use crate::svg::{escape_xml, estimate_width};
-use crate::{DiagramTheme, MeasureWidthFn, RenderError, TextStyle};
+use crate::svg::{element_attrs, escape_xml, estimate_width, line_bounds, rect_bounds};
+use crate::{DiagramTheme, MeasureWidthFn, RenderError, RenderWarning, RenderedElement, TextStyle};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Participant {
     id: String,
     label: String,
+    render_id: String,
+    source_line: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -18,21 +20,29 @@ enum SequenceItem {
         to: usize,
         label: String,
         dashed: bool,
+        render_id: String,
+        source_line: Option<usize>,
     },
     Note {
         placement: NotePlacement,
         target: usize,
         target_end: Option<usize>,
         text: String,
+        render_id: String,
+        source_line: Option<usize>,
     },
     FrameStart {
         kind: String,
         label: String,
+        source_line: Option<usize>,
     },
     FrameElse {
         label: String,
+        source_line: Option<usize>,
     },
-    FrameEnd,
+    FrameEnd {
+        source_line: Option<usize>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,6 +57,7 @@ pub(crate) struct SequenceDiagram {
     title: Option<String>,
     participants: Vec<Participant>,
     items: Vec<SequenceItem>,
+    warnings: Vec<RenderWarning>,
 }
 
 const PARTICIPANT_KEYWORDS: &[&str] = &[
@@ -61,13 +72,27 @@ const PARTICIPANT_KEYWORDS: &[&str] = &[
 
 const FRAME_KEYWORDS: &[&str] = &["alt", "opt", "loop", "par", "break", "critical", "group"];
 
-pub(crate) fn render(
+struct SequenceRenderOutput {
+    svg: String,
+    elements: Vec<RenderedElement>,
+    view_box: Option<crate::SvgRect>,
+}
+
+pub(crate) fn render_with_report(
     source: &str,
     theme: &DiagramTheme,
-    measure_width: Option<&MeasureWidthFn>,
-) -> Result<String, RenderError> {
+    measure_width: Option<&MeasureWidthFn<'_>>,
+) -> Result<crate::RenderReport, RenderError> {
     let diagram = parse_sequence(source)?;
-    Ok(render_sequence_svg(&diagram, theme, measure_width))
+    let warnings = diagram.warnings.clone();
+    let out = render_sequence_svg(&diagram, theme, measure_width);
+    Ok(crate::RenderReport {
+        svg: out.svg,
+        diagram_kind: crate::DiagramKind::Sequence,
+        warnings,
+        elements: out.elements,
+        view_box: out.view_box,
+    })
 }
 
 fn parse_participant_decl(rest: &str) -> (String, String) {
@@ -87,32 +112,62 @@ fn parse_sequence(source: &str) -> Result<SequenceDiagram, RenderError> {
     let mut title: Option<String> = None;
     let mut participants: Vec<Participant> = Vec::new();
     let mut items: Vec<SequenceItem> = Vec::new();
+    let mut warnings: Vec<RenderWarning> = Vec::new();
+    let mut message_count = 0usize;
+    let mut note_count = 0usize;
 
-    let mut get_or_add = |id: &str, label: Option<&str>| -> usize {
+    let mut get_or_add = |id: &str, label: Option<&str>, source_line: Option<usize>| -> usize {
         let id = id.trim().trim_matches('"');
         if let Some(idx) = participants.iter().position(|p| p.id == id) {
+            if let (Some(new_label), Some(p)) = (label, participants.get_mut(idx)) {
+                if p.label == p.id {
+                    p.label = new_label.to_string();
+                }
+                if p.source_line.is_none() {
+                    p.source_line = source_line;
+                }
+            }
             idx
         } else {
             let idx = participants.len();
             participants.push(Participant {
                 id: id.to_string(),
                 label: label.unwrap_or(id).to_string(),
+                render_id: format!("participant-{}", idx + 1),
+                source_line,
             });
             idx
         }
     };
 
-    for raw_line in source.lines() {
+    for (line_no0, raw_line) in source.lines().enumerate() {
+        let line_no = line_no0 + 1;
         let line = raw_line.trim();
-        if line.is_empty()
-            || line.starts_with('\'')
-            || line.starts_with("@startuml")
-            || line.starts_with("@enduml")
-            || line.starts_with("activate ")
-            || line.starts_with("deactivate ")
-            || line == "autonumber"
-            || line.starts_with("skinparam ")
-        {
+        if line.is_empty() || line.starts_with('\'') {
+            continue;
+        }
+        if line.starts_with("@startuml") || line.starts_with("@enduml") {
+            continue;
+        }
+        if line.starts_with("activate ") || line.starts_with("deactivate ") {
+            warnings.push(RenderWarning {
+                message: "activate/deactivate lines are ignored".to_string(),
+                source_line: Some(line_no),
+            });
+            continue;
+        }
+        if line == "autonumber" {
+            warnings.push(RenderWarning {
+                message: "autonumber is not rendered; sequence numbers are omitted".to_string(),
+                source_line: Some(line_no),
+            });
+            continue;
+        }
+        if line.starts_with("skinparam ") {
+            warnings.push(RenderWarning {
+                message: "skinparam lines are ignored by the built-in renderer".to_string(),
+                source_line: Some(line_no),
+            });
             continue;
         }
 
@@ -126,29 +181,41 @@ fn parse_sequence(source: &str) -> Result<SequenceDiagram, RenderError> {
             .find_map(|kw| line.strip_prefix(kw))
         {
             let (id, label) = parse_participant_decl(rest);
-            get_or_add(&id, Some(&label));
+            get_or_add(&id, Some(&label), Some(line_no));
             continue;
         }
 
-        if let Some(note) = parse_note(line, &mut get_or_add) {
+        if let Some(note) = parse_note(line, line_no, &mut get_or_add) {
+            note_count += 1;
+            let mut note = note;
+            if let SequenceItem::Note { render_id, .. } = &mut note {
+                *render_id = format!("note-{note_count}");
+            }
             items.push(note);
             continue;
         }
 
         if line == "end" {
-            items.push(SequenceItem::FrameEnd);
+            items.push(SequenceItem::FrameEnd {
+                source_line: Some(line_no),
+            });
             continue;
         }
 
         if let Some(rest) = line.strip_prefix("else") {
             items.push(SequenceItem::FrameElse {
                 label: rest.trim().to_string(),
+                source_line: Some(line_no),
             });
             continue;
         }
 
         if let Some((kind, label)) = parse_frame_start(line) {
-            items.push(SequenceItem::FrameStart { kind, label });
+            items.push(SequenceItem::FrameStart {
+                kind,
+                label,
+                source_line: Some(line_no),
+            });
             continue;
         }
 
@@ -157,14 +224,17 @@ fn parse_sequence(source: &str) -> Result<SequenceDiagram, RenderError> {
                 Some((r, l)) => (r.trim(), l.trim().to_string()),
                 None => (rhs_label.trim(), String::new()),
             };
-            let a = get_or_add(lhs, None);
-            let b = get_or_add(rhs, None);
+            let a = get_or_add(lhs, None, Some(line_no));
+            let b = get_or_add(rhs, None, Some(line_no));
             let (from, to) = if reverse { (b, a) } else { (a, b) };
+            message_count += 1;
             items.push(SequenceItem::Message {
                 from,
                 to,
                 label,
                 dashed,
+                render_id: format!("message-{message_count}"),
+                source_line: Some(line_no),
             });
         } else {
             return Err(RenderError::Unsupported(line.to_string()));
@@ -179,6 +249,7 @@ fn parse_sequence(source: &str) -> Result<SequenceDiagram, RenderError> {
         title,
         participants,
         items,
+        warnings,
     })
 }
 
@@ -198,7 +269,8 @@ fn parse_frame_start(line: &str) -> Option<(String, String)> {
 
 fn parse_note(
     line: &str,
-    get_or_add: &mut impl FnMut(&str, Option<&str>) -> usize,
+    source_line: usize,
+    get_or_add: &mut impl FnMut(&str, Option<&str>, Option<usize>) -> usize,
 ) -> Option<SequenceItem> {
     let lower = line.to_ascii_lowercase();
     let (placement, rest_start) = if lower.starts_with("note left of ") {
@@ -218,25 +290,40 @@ fn parse_note(
         .map(str::trim)
         .filter(|s| !s.is_empty());
     let first = parts.next()?;
-    let target = get_or_add(first, None);
-    let target_end = parts.next().map(|second| get_or_add(second, None));
+    let target = get_or_add(first, None, Some(source_line));
+    let target_end = parts
+        .next()
+        .map(|second| get_or_add(second, None, Some(source_line)));
 
     Some(SequenceItem::Note {
         placement,
         target,
         target_end,
         text: text.trim().to_string(),
+        render_id: String::new(),
+        source_line: Some(source_line),
     })
 }
 
 fn split_arrow(line: &str) -> Option<(&str, &str, bool, bool)> {
+    // Longest tokens first so `->>`/`-->>`/`<->` aren't mis-parsed as `->`/`<-`.
     for (arrow, dashed, reverse) in [
+        ("<->", false, false),
+        ("-->>", true, false),
+        ("->>", false, false),
+        ("--\\", true, false), // rare, but keep explicit
+        ("-\\", false, false),
+        ("--x", true, false),
+        ("-x", false, false),
         ("-->", true, false),
         ("->", false, false),
+        ("<<--", true, true),
         ("<--", true, true),
+        ("<<-", false, true),
         ("<-", false, true),
     ] {
         if let Some((lhs, rhs)) = line.split_once(arrow) {
+            // `<->` is ambiguous in direction; render as left-to-right for now.
             return Some((lhs.trim(), rhs.trim(), dashed, reverse));
         }
     }
@@ -246,8 +333,8 @@ fn split_arrow(line: &str) -> Option<(&str, &str, bool, bool)> {
 fn render_sequence_svg(
     diagram: &SequenceDiagram,
     theme: &DiagramTheme,
-    measure_width: Option<&MeasureWidthFn>,
-) -> String {
+    measure_width: Option<&MeasureWidthFn<'_>>,
+) -> SequenceRenderOutput {
     let padding = 24.0;
     let box_pad_x = 18.0;
     let box_height = 36.0;
@@ -295,7 +382,7 @@ fn render_sequence_svg(
             SequenceItem::Message { .. } => msg_gap,
             SequenceItem::Note { .. } => note_gap,
             SequenceItem::FrameStart { .. } | SequenceItem::FrameElse { .. } => frame_step,
-            SequenceItem::FrameEnd => 18.0,
+            SequenceItem::FrameEnd { .. } => 18.0,
         })
         .sum();
 
@@ -304,6 +391,7 @@ fn render_sequence_svg(
     let height = bottom_box_y + box_height + padding;
 
     let mut svg = String::new();
+    let mut elements: Vec<RenderedElement> = Vec::new();
     let _ = writeln!(
         svg,
         r#"<svg xmlns="http://www.w3.org/2000/svg" width="{content_width:.1}" height="{height:.1}" viewBox="0 0 {content_width:.1} {height:.1}" font-family="{font}">"#,
@@ -342,7 +430,7 @@ fn render_sequence_svg(
     }
 
     // Top & bottom participant boxes
-    for box_y in [top_y, bottom_box_y] {
+    for (box_index, box_y) in [top_y, bottom_box_y].into_iter().enumerate() {
         for ((participant, &w), &cx) in diagram
             .participants
             .iter()
@@ -351,12 +439,26 @@ fn render_sequence_svg(
         {
             let x = cx - w / 2.0;
             let ty = box_y + box_height / 2.0 + theme.font_size as f64 * 0.35;
+            let attrs = element_attrs(
+                &participant.render_id,
+                "participant",
+                participant.source_line,
+            );
             let _ = writeln!(
                 svg,
-                r#"  <rect x="{x:.1}" y="{box_y:.1}" width="{w:.1}" height="{box_height:.1}" rx="4" fill="{surface}" stroke="{border}" stroke-width="1.5"/>"#,
+                r#"  <rect x="{x:.1}" y="{box_y:.1}" width="{w:.1}" height="{box_height:.1}" rx="4" fill="{surface}" stroke="{border}" stroke-width="1.5"{attrs}/>"#,
                 surface = escape_xml(&theme.surface),
                 border = escape_xml(&theme.border),
             );
+            if box_index == 0 {
+                elements.push(RenderedElement {
+                    id: participant.render_id.clone(),
+                    kind: "participant".to_string(),
+                    source_line: participant.source_line,
+                    label: Some(participant.label.clone()),
+                    bounds: Some(rect_bounds(x, box_y, w, box_height)),
+                });
+            }
             let _ = writeln!(
                 svg,
                 r#"  <text x="{cx:.1}" y="{ty:.1}" text-anchor="middle" font-size="{fs:.1}" font-weight="600" fill="{text}">{label}</text>"#,
@@ -375,11 +477,11 @@ fn render_sequence_svg(
 
     for item in &diagram.items {
         match item {
-            SequenceItem::FrameStart { kind, label } => {
+            SequenceItem::FrameStart { kind, label, .. } => {
                 frames.push((y, kind.clone(), label.clone()));
                 y += frame_step;
             }
-            SequenceItem::FrameElse { label } => {
+            SequenceItem::FrameElse { label, .. } => {
                 let mid_y = y + frame_step * 0.35;
                 let _ = writeln!(
                     svg,
@@ -399,7 +501,7 @@ fn render_sequence_svg(
                 }
                 y += frame_step;
             }
-            SequenceItem::FrameEnd => {
+            SequenceItem::FrameEnd { .. } => {
                 let bottom_y = y + 6.0;
                 if let Some((start_y, kind, label)) = frames.pop() {
                     let frame_h = (bottom_y - start_y).max(frame_step);
@@ -444,6 +546,8 @@ fn render_sequence_svg(
                 target,
                 target_end,
                 text,
+                render_id,
+                source_line,
             } => {
                 let tw = estimate_width(text, &normal_style, measure_width).max(52.0);
                 let nw = tw + 16.0;
@@ -458,12 +562,20 @@ fn render_sequence_svg(
                         (c1 + c2) / 2.0 - nw / 2.0
                     }
                 };
+                let attrs = element_attrs(render_id, "note", *source_line);
                 let _ = writeln!(
                     svg,
-                    r#"  <rect x="{nx:.1}" y="{ny:.1}" width="{nw:.1}" height="{nh:.1}" rx="3" fill="{container}" stroke="{border}" stroke-width="1.1"/>"#,
+                    r#"  <rect x="{nx:.1}" y="{ny:.1}" width="{nw:.1}" height="{nh:.1}" rx="3" fill="{container}" stroke="{border}" stroke-width="1.1"{attrs}/>"#,
                     container = escape_xml(&theme.container),
                     border = escape_xml(&theme.border),
                 );
+                elements.push(RenderedElement {
+                    id: render_id.clone(),
+                    kind: "note".to_string(),
+                    source_line: *source_line,
+                    label: Some(text.clone()),
+                    bounds: Some(rect_bounds(nx, ny, nw, nh)),
+                });
                 let _ = writeln!(
                     svg,
                     r#"  <text x="{:.1}" y="{:.1}" text-anchor="middle" font-size="{fs:.1}" fill="{text_color}">{label}</text>"#,
@@ -480,6 +592,8 @@ fn render_sequence_svg(
                 to,
                 label,
                 dashed,
+                render_id,
+                source_line,
             } => {
                 let line_y = y + msg_gap * 0.5;
                 let x1 = centers[*from];
@@ -489,16 +603,24 @@ fn render_sequence_svg(
                 } else {
                     ""
                 };
+                let attrs = element_attrs(render_id, "message", *source_line);
                 if from == to {
                     let loop_w = 34.0;
                     let loop_h = 20.0;
                     let _ = writeln!(
                         svg,
-                        r#"  <path d="M {x1:.1} {line_y:.1} H {:.1} V {:.1} H {x1:.1}" fill="none" stroke="{accent}" stroke-width="1.5"{dash} marker-end="url(#puml-arrow)"/>"#,
+                        r#"  <path d="M {x1:.1} {line_y:.1} H {:.1} V {:.1} H {x1:.1}" fill="none" stroke="{accent}" stroke-width="1.5"{dash} marker-end="url(#puml-arrow)"{attrs}/>"#,
                         x1 + loop_w,
                         line_y + loop_h,
                         accent = escape_xml(&theme.accent),
                     );
+                    elements.push(RenderedElement {
+                        id: render_id.clone(),
+                        kind: "message".to_string(),
+                        source_line: *source_line,
+                        label: (!label.is_empty()).then(|| label.clone()),
+                        bounds: Some(line_bounds(x1, line_y, x1 + loop_w, line_y + loop_h, 8.0)),
+                    });
                     if !label.is_empty() {
                         let _ = writeln!(
                             svg,
@@ -513,9 +635,16 @@ fn render_sequence_svg(
                 } else {
                     let _ = writeln!(
                         svg,
-                        r#"  <line x1="{x1:.1}" y1="{line_y:.1}" x2="{x2:.1}" y2="{line_y:.1}" stroke="{accent}" stroke-width="1.5"{dash} marker-end="url(#puml-arrow)"/>"#,
+                        r#"  <line x1="{x1:.1}" y1="{line_y:.1}" x2="{x2:.1}" y2="{line_y:.1}" stroke="{accent}" stroke-width="1.5"{dash} marker-end="url(#puml-arrow)"{attrs}/>"#,
                         accent = escape_xml(&theme.accent),
                     );
+                    elements.push(RenderedElement {
+                        id: render_id.clone(),
+                        kind: "message".to_string(),
+                        source_line: *source_line,
+                        label: (!label.is_empty()).then(|| label.clone()),
+                        bounds: Some(line_bounds(x1, line_y, x2, line_y, 12.0)),
+                    });
                     if !label.is_empty() {
                         let mid = (x1 + x2) / 2.0;
                         let lw = estimate_width(label, &normal_style, measure_width);
@@ -544,5 +673,9 @@ fn render_sequence_svg(
     }
 
     svg.push_str("</svg>\n");
-    svg
+    SequenceRenderOutput {
+        svg,
+        elements,
+        view_box: Some(rect_bounds(0.0, 0.0, content_width, height)),
+    }
 }
