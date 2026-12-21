@@ -128,3 +128,122 @@ fn er_left_to_right_direction_is_used() {
     assert_ne!(top_to_bottom.svg, left_to_right.svg);
     assert!(left_to_right.view_box.is_some());
 }
+
+fn class_source(direction: bool) -> String {
+    let mut source = String::from("@startuml\ntitle Relations\n");
+    for i in 0..12 {
+        source.push_str(&format!(
+            "class C{i} {{\n+field{i}: Int\n+method{i}()\n}}\n"
+        ));
+    }
+    source.push_str("C0 <|-- C1 : extends\n");
+    source.push_str("C1 --|> C0 : extends_end\n");
+    source.push_str("C2 *-- C3 : composition\n");
+    source.push_str("C4 o-- C5 : aggregation\n");
+    source.push_str("C6 --> C7 : association\n");
+    source.push_str("C8 ..> C9 : dependency\n");
+    source.push_str("C10 ..|> C11 : realization\n");
+    if direction {
+        source.push_str("left to right direction\n");
+    }
+    source.push_str("@enduml");
+    source
+}
+
+#[test]
+fn class_large_diagram_renders_relation_kinds_deterministically() {
+    let source = class_source(false);
+    let theme = DiagramTheme::default();
+
+    let first = render_with_report(&source, &theme, None).expect("render class diagram");
+    let second = render_with_report(&source, &theme, None).expect("render class diagram");
+
+    assert_eq!(first.diagram_kind, DiagramKind::Class);
+    assert!(first.svg.starts_with("<svg"));
+    assert_matching_tags(&first.svg);
+    assert_eq!(first.svg, second.svg);
+    assert!(!first.svg.contains("NaN"));
+    assert!(!first.svg.contains("inf"));
+
+    for i in 0..12 {
+        assert!(first.svg.contains(&format!(">C{i}</text>")));
+        assert!(first.svg.contains(&format!(">+field{i}: Int</text>")));
+        assert!(first.svg.contains(&format!(">+method{i}()</text>")));
+    }
+    for label in [
+        "extends",
+        "extends_end",
+        "composition",
+        "aggregation",
+        "association",
+        "dependency",
+        "realization",
+    ] {
+        assert!(
+            first.svg.contains(&format!(">{label}</text>")),
+            "missing relation label {label}"
+        );
+    }
+
+    assert!(
+        first
+            .svg
+            .contains(r#"marker-start="url(#puml-class-triangle)""#)
+    );
+    assert!(
+        first
+            .svg
+            .contains(r#"marker-start="url(#puml-class-diamond-filled)""#)
+    );
+    assert!(
+        first
+            .svg
+            .contains(r#"marker-start="url(#puml-class-diamond-open)""#)
+    );
+    assert!(
+        first
+            .svg
+            .contains(r#"marker-end="url(#puml-class-triangle)""#)
+    );
+    assert!(
+        first
+            .svg
+            .contains(r#"marker-end="url(#puml-class-arrow-open)""#)
+    );
+    assert_eq!(first.svg.matches(r#"stroke-dasharray="5 4""#).count(), 2);
+
+    assert_eq!(
+        first
+            .elements
+            .iter()
+            .filter(|element| element.kind == "class")
+            .count(),
+        12
+    );
+    assert_eq!(
+        first
+            .elements
+            .iter()
+            .filter(|element| element.kind == "relation")
+            .count(),
+        7
+    );
+}
+
+#[test]
+fn class_left_to_right_direction_is_used() {
+    let theme = DiagramTheme::default();
+    let top_to_bottom = render_with_report(&class_source(false), &theme, None)
+        .expect("render top-to-bottom class diagram");
+    let left_to_right = render_with_report(&class_source(true), &theme, None)
+        .expect("render left-to-right class diagram");
+
+    assert_matching_tags(&left_to_right.svg);
+    assert_eq!(left_to_right.svg, {
+        let again = render_with_report(&class_source(true), &theme, None)
+            .expect("render left-to-right class diagram");
+        again.svg
+    });
+    assert_ne!(top_to_bottom.svg, left_to_right.svg);
+    assert!(left_to_right.view_box.is_some());
+}
