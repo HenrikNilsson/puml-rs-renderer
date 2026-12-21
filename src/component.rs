@@ -2,8 +2,9 @@
 
 use std::fmt::Write as _;
 
+use crate::layered::{self, Direction, LayoutConfig, LayoutEdge, LayoutNode};
 use crate::svg::{
-    clip_line_to_rect, element_attrs, escape_xml, estimate_width, line_bounds, rect_bounds,
+    clamp_finite, element_attrs, escape_xml, estimate_width, polyline_bounds, rect_bounds,
 };
 use crate::{DiagramTheme, MeasureWidthFn, RenderError, RenderWarning, RenderedElement, TextStyle};
 
@@ -112,6 +113,7 @@ fn render_internal(
     let mut nodes: Vec<Node> = Vec::new();
     let mut edges: Vec<Edge> = Vec::new();
     let mut warnings: Vec<RenderWarning> = Vec::new();
+    let mut left_to_right = false;
 
     for (line_no0, raw) in source.lines().enumerate() {
         let line_no = line_no0 + 1;
@@ -130,6 +132,15 @@ fn render_internal(
             continue;
         }
         if line == "{" || line == "}" {
+            continue;
+        }
+
+        if line.eq_ignore_ascii_case("left to right direction") {
+            left_to_right = true;
+            continue;
+        }
+        if line.eq_ignore_ascii_case("top to bottom direction") {
+            left_to_right = false;
             continue;
         }
 
@@ -197,7 +208,6 @@ fn render_internal(
 
     let padding = 24.0;
     let gap_x = 56.0;
-    let gap_y = 44.0;
     let box_h = 40.0;
     let title_h = if title.is_some() { 32.0 } else { 0.0 };
 
@@ -206,28 +216,64 @@ fn render_internal(
         font_size: theme.font_size,
         font_weight: "600",
     };
+    let label_style = TextStyle {
+        font_family: &theme.font_family,
+        font_size: (theme.font_size - 2.0).max(1.0),
+        font_weight: "normal",
+    };
 
-    let cols = ((nodes.len() as f64).sqrt().ceil() as usize).max(1);
     let widths: Vec<f64> = nodes
         .iter()
         .map(|n| estimate_width(&n.label, &style, measure_width).max(72.0) + 32.0)
         .collect();
+    let heights: Vec<f64> = nodes.iter().map(|_| box_h).collect();
 
-    let mut positions = Vec::with_capacity(nodes.len());
-    let mut cur_x = padding;
-    let mut cur_y = padding + title_h + 8.0;
-    let mut total_w = 0.0_f64;
-    for (i, &w) in widths.iter().enumerate() {
-        if i > 0 && i % cols == 0 {
-            total_w = total_w.max(cur_x - gap_x + padding);
-            cur_x = padding;
-            cur_y += box_h + gap_y;
-        }
-        positions.push((cur_x, cur_y));
-        cur_x += w + gap_x;
-    }
-    total_w = total_w.max(cur_x - gap_x + padding).max(220.0);
-    let total_h = cur_y + box_h + padding;
+    let label_sizes: Vec<Option<(f64, f64)>> = edges
+        .iter()
+        .map(|edge| {
+            if edge.label.is_empty() {
+                None
+            } else {
+                Some((
+                    estimate_width(&edge.label, &label_style, measure_width) + 12.0,
+                    label_style.font_size as f64 + 8.0,
+                ))
+            }
+        })
+        .collect();
+
+    let layout_nodes: Vec<LayoutNode> = widths
+        .iter()
+        .zip(heights.iter())
+        .map(|(&width, &height)| LayoutNode { width, height })
+        .collect();
+    let layout_edges: Vec<LayoutEdge> = edges
+        .iter()
+        .zip(label_sizes.iter())
+        .map(|(edge, label)| LayoutEdge {
+            from: edge.from,
+            to: edge.to,
+            label: *label,
+        })
+        .collect();
+    let result = layered::layout(
+        &layout_nodes,
+        &layout_edges,
+        &LayoutConfig {
+            direction: if left_to_right {
+                Direction::LeftToRight
+            } else {
+                Direction::TopToBottom
+            },
+            node_gap: gap_x,
+            layer_gap: 56.0,
+            margin: padding,
+            sweeps: 8,
+        },
+    );
+
+    let total_w = clamp_finite(result.width, 220.0, 1.0, f64::MAX).max(220.0);
+    let total_h = clamp_finite(result.height + title_h, 1.0, 1.0, f64::MAX);
 
     let mut svg = String::new();
     let mut elements = Vec::new();
@@ -259,20 +305,27 @@ fn render_internal(
         );
     }
 
-    for (i, edge) in edges.iter().enumerate() {
-        let (x1, y1) = positions[edge.from];
-        let (x2, y2) = positions[edge.to];
-        let cx1 = x1 + widths[edge.from] / 2.0;
-        let cy1 = y1 + box_h / 2.0;
-        let cx2 = x2 + widths[edge.to] / 2.0;
-        let cy2 = y2 + box_h / 2.0;
-        let (sx, sy) = clip_line_to_rect(cx1, cy1, widths[edge.from], box_h, cx2, cy2);
-        let (ex, ey) = clip_line_to_rect(cx2, cy2, widths[edge.to], box_h, cx1, cy1);
+    for (i, (edge, route)) in edges.iter().zip(result.edges.iter()).enumerate() {
+        let points: Vec<(f64, f64)> = route
+            .points
+            .iter()
+            .map(|&(x, y)| {
+                (
+                    clamp_finite(x, 0.0, 0.0, total_w),
+                    clamp_finite(y + title_h, 0.0, 0.0, total_h),
+                )
+            })
+            .collect();
+        let point_string = points
+            .iter()
+            .map(|(x, y)| format!("{x:.1},{y:.1}"))
+            .collect::<Vec<_>>()
+            .join(" ");
         let edge_id = format!("edge-{}", i + 1);
         let attrs = element_attrs(&edge_id, "edge", edge.source_line);
         let _ = writeln!(
             svg,
-            r#"  <line x1="{sx:.1}" y1="{sy:.1}" x2="{ex:.1}" y2="{ey:.1}" stroke="{accent}" stroke-width="1.4" marker-end="url(#puml-comp-arrow)"{attrs}/>"#,
+            r#"  <polyline points="{point_string}" fill="none" stroke="{accent}" stroke-width="1.4" marker-end="url(#puml-comp-arrow)"{attrs}/>"#,
             accent = escape_xml(&theme.accent),
         );
         elements.push(RenderedElement {
@@ -284,38 +337,48 @@ fn render_internal(
             } else {
                 Some(edge.label.clone())
             },
-            bounds: Some(line_bounds(sx, sy, ex, ey, 6.0)),
+            bounds: Some(polyline_bounds(&points, 6.0)),
         });
-        if !edge.label.is_empty() {
+
+        if let (Some((label_w, label_h)), Some((cx, cy))) =
+            (label_sizes.get(i).copied().flatten(), route.label_center)
+        {
+            let cx = clamp_finite(cx, 0.0, 0.0, total_w);
+            let cy = clamp_finite(cy + title_h, 0.0, 0.0, total_h);
+            let lx = clamp_finite(cx - label_w / 2.0, 0.0, 0.0, total_w);
+            let ly = clamp_finite(cy - label_h / 2.0, 0.0, 0.0, total_h);
             let _ = writeln!(
                 svg,
-                r#"  <text x="{:.1}" y="{:.1}" text-anchor="middle" font-size="{fs:.1}" fill="{text}">{label}</text>"#,
-                (sx + ex) / 2.0,
-                (sy + ey) / 2.0 - 5.0,
-                fs = theme.font_size - 2.0,
+                r#"  <rect x="{lx:.1}" y="{ly:.1}" width="{label_w:.1}" height="{label_h:.1}" fill="{bg}"/>"#,
+                bg = escape_xml(&theme.background),
+            );
+            let _ = writeln!(
+                svg,
+                r#"  <text x="{cx:.1}" y="{:.1}" text-anchor="middle" font-size="{fs:.1}" fill="{text}">{label}</text>"#,
+                cy + label_style.font_size as f64 * 0.35,
+                fs = label_style.font_size,
                 text = escape_xml(&theme.text),
                 label = escape_xml(&edge.label),
             );
         }
     }
 
-    for (i, ((node, &(x, y)), &w)) in nodes
-        .iter()
-        .zip(positions.iter())
-        .zip(widths.iter())
-        .enumerate()
-    {
-        let cx = x + w / 2.0;
-        let cy = y + box_h / 2.0;
+    for (i, (node, pos)) in nodes.iter().zip(result.nodes.iter()).enumerate() {
+        let x = clamp_finite(pos.x, 0.0, 0.0, total_w);
+        let y = clamp_finite(pos.y + title_h, 0.0, 0.0, total_h);
+        let w = widths.get(i).copied().unwrap_or(104.0);
+        let h = heights.get(i).copied().unwrap_or(box_h);
+        let cx = clamp_finite(x + w / 2.0, 0.0, 0.0, total_w);
+        let cy = clamp_finite(y + h / 2.0, 0.0, 0.0, total_h);
         let node_id = format!("node-{}", i + 1);
         let attrs = element_attrs(&node_id, "node", node.source_line);
         match node.shape {
             Shape::Oval => {
+                let rx = (w / 2.0).max(1.0);
+                let ry = (h / 2.0).max(1.0);
                 let _ = writeln!(
                     svg,
-                    r#"  <ellipse cx="{cx:.1}" cy="{cy:.1}" rx="{:.1}" ry="{:.1}" fill="{surface}" stroke="{border}" stroke-width="1.5"{attrs}/>"#,
-                    w / 2.0,
-                    box_h / 2.0,
+                    r#"  <ellipse cx="{cx:.1}" cy="{cy:.1}" rx="{rx:.1}" ry="{ry:.1}" fill="{surface}" stroke="{border}" stroke-width="1.5"{attrs}/>"#,
                     surface = escape_xml(&theme.surface),
                     border = escape_xml(&theme.border),
                 );
@@ -324,7 +387,7 @@ fn render_internal(
                 let rx = if node.shape == Shape::Cylinder { 10 } else { 4 };
                 let _ = writeln!(
                     svg,
-                    r#"  <rect x="{x:.1}" y="{y:.1}" width="{w:.1}" height="{box_h:.1}" rx="{rx}" fill="{surface}" stroke="{border}" stroke-width="1.5"{attrs}/>"#,
+                    r#"  <rect x="{x:.1}" y="{y:.1}" width="{w:.1}" height="{h:.1}" rx="{rx}" fill="{surface}" stroke="{border}" stroke-width="1.5"{attrs}/>"#,
                     surface = escape_xml(&theme.surface),
                     border = escape_xml(&theme.border),
                 );
@@ -335,7 +398,7 @@ fn render_internal(
             kind: "node".to_string(),
             source_line: node.source_line,
             label: Some(node.label.clone()),
-            bounds: Some(rect_bounds(x, y, w, box_h)),
+            bounds: Some(rect_bounds(x, y, w, h)),
         });
         let _ = writeln!(
             svg,

@@ -247,3 +247,176 @@ fn class_left_to_right_direction_is_used() {
     assert_ne!(top_to_bottom.svg, left_to_right.svg);
     assert!(left_to_right.view_box.is_some());
 }
+
+fn state_source(direction: bool) -> String {
+    let mut source = String::from("@startuml\ntitle Workflow\n[*] --> S0\n");
+    for i in 0..11 {
+        source.push_str(&format!("state S{i} {{\n"));
+        source.push_str("}\n");
+    }
+    for i in 0..10 {
+        source.push_str(&format!("S{i} --> S{} : step{i}\n", i + 1));
+    }
+    if direction {
+        source.push_str("left to right direction\n");
+    }
+    source.push_str("@enduml");
+    source
+}
+
+#[test]
+fn state_large_diagram_renders_deterministically() {
+    let source = state_source(false);
+    let theme = DiagramTheme::default();
+
+    let first = render_with_report(&source, &theme, None).expect("render state diagram");
+    let second = render_with_report(&source, &theme, None).expect("render state diagram");
+
+    assert_eq!(first.diagram_kind, DiagramKind::State);
+    assert!(first.svg.starts_with("<svg"));
+    assert_matching_tags(&first.svg);
+    assert_eq!(first.svg, second.svg);
+    assert!(!first.svg.contains("NaN"));
+    assert!(!first.svg.contains("inf"));
+    assert!(!first.svg.contains("S0 {"));
+
+    for i in 0..11 {
+        assert!(first.svg.contains(&format!(">S{i}</text>")));
+    }
+    for i in 0..10 {
+        assert!(first.svg.contains(&format!(">step{i}</text>")));
+    }
+    assert_eq!(
+        first
+            .elements
+            .iter()
+            .filter(|element| element.kind == "state")
+            .count(),
+        12
+    );
+    assert_eq!(
+        first
+            .elements
+            .iter()
+            .filter(|element| element.kind == "transition")
+            .count(),
+        11
+    );
+}
+
+#[test]
+fn state_composite_header_does_not_enter_state_name() {
+    let source = "@startuml\nstate Foo {\n[*] --> Foo\n}\n@enduml";
+    let report = render_with_report(source, &DiagramTheme::default(), None).expect("render");
+    assert!(report.svg.contains(">Foo</text>"));
+    assert!(!report.svg.contains("Foo {"));
+    assert!(
+        report
+            .elements
+            .iter()
+            .any(|element| element.label.as_deref() == Some("Foo"))
+    );
+}
+
+#[test]
+fn state_left_to_right_direction_is_used() {
+    let theme = DiagramTheme::default();
+    let top_to_bottom = render_with_report(&state_source(false), &theme, None)
+        .expect("render top-to-bottom state diagram");
+    let left_to_right = render_with_report(&state_source(true), &theme, None)
+        .expect("render left-to-right state diagram");
+
+    assert_matching_tags(&left_to_right.svg);
+    assert_eq!(left_to_right.svg, {
+        let again = render_with_report(&state_source(true), &theme, None)
+            .expect("render left-to-right state diagram");
+        again.svg
+    });
+    assert_ne!(top_to_bottom.svg, left_to_right.svg);
+}
+
+fn component_source(direction: bool) -> String {
+    let mut source = String::from("@startuml\ntitle Services\n");
+    source.push_str("component C0\n");
+    source.push_str("usecase U1\n");
+    for i in 2..12 {
+        if i % 4 == 2 {
+            source.push_str(&format!("component [C{i}]\n"));
+        } else if i % 4 == 3 {
+            source.push_str(&format!("database D{i}\n"));
+        } else if i % 4 == 0 {
+            source.push_str(&format!("actor A{i}\n"));
+        } else {
+            source.push_str(&format!("node N{i}\n"));
+        }
+    }
+    let names = [
+        "C0", "U1", "C2", "D3", "A4", "N5", "C6", "D7", "A8", "N9", "C10", "D11",
+    ];
+    for pair in names.windows(2) {
+        source.push_str(&format!("{} --> {} : call{}\n", pair[0], pair[1], pair[0]));
+    }
+    if direction {
+        source.push_str("left to right direction\n");
+    }
+    source.push_str("@enduml");
+    source
+}
+
+#[test]
+fn component_large_diagram_renders_deterministically() {
+    let source = component_source(false);
+    let theme = DiagramTheme::default();
+
+    let first = render_with_report(&source, &theme, None).expect("render component diagram");
+    let second = render_with_report(&source, &theme, None).expect("render component diagram");
+
+    assert_eq!(first.diagram_kind, DiagramKind::Component);
+    assert!(first.svg.starts_with("<svg"));
+    assert_matching_tags(&first.svg);
+    assert_eq!(first.svg, second.svg);
+    assert!(!first.svg.contains("NaN"));
+    assert!(!first.svg.contains("inf"));
+
+    for label in [
+        "C0", "U1", "C2", "D3", "A4", "N5", "C6", "D7", "A8", "N9", "C10", "D11",
+    ] {
+        assert!(
+            first.svg.contains(&format!(">{label}</text>")),
+            "missing node label {label}"
+        );
+    }
+    assert_eq!(
+        first
+            .elements
+            .iter()
+            .filter(|element| element.kind == "node")
+            .count(),
+        12
+    );
+    assert_eq!(
+        first
+            .elements
+            .iter()
+            .filter(|element| element.kind == "edge")
+            .count(),
+        11
+    );
+}
+
+#[test]
+fn component_left_to_right_direction_is_used() {
+    let theme = DiagramTheme::default();
+    let top_to_bottom = render_with_report(&component_source(false), &theme, None)
+        .expect("render top-to-bottom component diagram");
+    let left_to_right = render_with_report(&component_source(true), &theme, None)
+        .expect("render left-to-right component diagram");
+
+    assert_matching_tags(&left_to_right.svg);
+    assert_eq!(left_to_right.svg, {
+        let again = render_with_report(&component_source(true), &theme, None)
+            .expect("render left-to-right component diagram");
+        again.svg
+    });
+    assert_ne!(top_to_bottom.svg, left_to_right.svg);
+}

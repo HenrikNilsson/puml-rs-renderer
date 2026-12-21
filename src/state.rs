@@ -2,7 +2,10 @@
 
 use std::fmt::Write as _;
 
-use crate::svg::{element_attrs, escape_xml, estimate_width, line_bounds, rect_bounds};
+use crate::layered::{self, Direction, LayoutConfig, LayoutEdge, LayoutNode};
+use crate::svg::{
+    clamp_finite, element_attrs, escape_xml, estimate_width, polyline_bounds, rect_bounds,
+};
 use crate::{DiagramTheme, MeasureWidthFn, RenderError, RenderWarning, RenderedElement, TextStyle};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -27,6 +30,7 @@ struct StateDiagram {
     states: Vec<StateNode>,
     transitions: Vec<Transition>,
     warnings: Vec<RenderWarning>,
+    left_to_right: bool,
 }
 
 pub(crate) fn looks_like_state_diagram(source: &str) -> bool {
@@ -99,6 +103,7 @@ fn parse_state_diagram(source: &str) -> Result<StateDiagram, RenderError> {
     let mut states: Vec<StateNode> = Vec::new();
     let mut transitions: Vec<Transition> = Vec::new();
     let mut warnings: Vec<RenderWarning> = Vec::new();
+    let mut left_to_right = false;
 
     for (line_no0, raw_line) in source.lines().enumerate() {
         let line_no = line_no0 + 1;
@@ -117,13 +122,25 @@ fn parse_state_diagram(source: &str) -> Result<StateDiagram, RenderError> {
             continue;
         }
 
+        if line.eq_ignore_ascii_case("left to right direction") {
+            left_to_right = true;
+            continue;
+        }
+        if line.eq_ignore_ascii_case("top to bottom direction") {
+            left_to_right = false;
+            continue;
+        }
+
         if let Some(rest) = line.strip_prefix("title ") {
             title = Some(rest.trim().to_string());
             continue;
         }
 
         if let Some(rest) = line.strip_prefix("state ") {
-            let trimmed = rest.trim().trim_end_matches('{').trim();
+            let rest = rest.trim();
+            // Composite states are flattened in Phase 3; strip only the
+            // trailing brace so it never becomes part of the state name.
+            let trimmed = rest.strip_suffix('{').unwrap_or(rest).trim();
             if let Some((label, id)) = trimmed.split_once(" as ") {
                 get_or_add_state(
                     &mut states,
@@ -170,6 +187,7 @@ fn parse_state_diagram(source: &str) -> Result<StateDiagram, RenderError> {
         states,
         transitions,
         warnings,
+        left_to_right,
     })
 }
 
@@ -181,6 +199,7 @@ fn render_state_svg(
     let padding = 24.0;
     let gap_x = 64.0;
     let box_h = 38.0;
+    let endpoint_size = 24.0;
     let title_h = if diagram.title.is_some() { 32.0 } else { 0.0 };
 
     let bold_style = TextStyle {
@@ -188,27 +207,83 @@ fn render_state_svg(
         font_size: theme.font_size,
         font_weight: "600",
     };
+    let label_style = TextStyle {
+        font_family: &theme.font_family,
+        font_size: (theme.font_size - 2.0).max(1.0),
+        font_weight: "normal",
+    };
 
-    let mut widths = Vec::with_capacity(diagram.states.len());
-    for state in &diagram.states {
-        if state.is_endpoint {
-            widths.push(24.0);
-        } else {
-            let w = estimate_width(&state.label, &bold_style, measure_width).max(60.0) + 28.0;
-            widths.push(w);
-        }
-    }
+    let widths: Vec<f64> = diagram
+        .states
+        .iter()
+        .map(|state| {
+            if state.is_endpoint {
+                endpoint_size
+            } else {
+                estimate_width(&state.label, &bold_style, measure_width).max(60.0) + 28.0
+            }
+        })
+        .collect();
+    let heights: Vec<f64> = diagram
+        .states
+        .iter()
+        .map(|state| {
+            if state.is_endpoint {
+                endpoint_size
+            } else {
+                box_h
+            }
+        })
+        .collect();
 
-    let mut centers = Vec::with_capacity(diagram.states.len());
-    let mut cursor_x = padding;
-    for w in &widths {
-        centers.push(cursor_x + w / 2.0);
-        cursor_x += w + gap_x;
-    }
+    let label_sizes: Vec<Option<(f64, f64)>> = diagram
+        .transitions
+        .iter()
+        .map(|tr| {
+            if tr.label.is_empty() {
+                None
+            } else {
+                Some((
+                    estimate_width(&tr.label, &label_style, measure_width) + 12.0,
+                    label_style.font_size as f64 + 8.0,
+                ))
+            }
+        })
+        .collect();
 
-    let total_w = (cursor_x - gap_x + padding).max(220.0);
-    let cy = padding + title_h + 24.0 + box_h / 2.0;
-    let total_h = cy + box_h / 2.0 + 36.0 + padding;
+    let layout_nodes: Vec<LayoutNode> = widths
+        .iter()
+        .zip(heights.iter())
+        .map(|(&width, &height)| LayoutNode { width, height })
+        .collect();
+    let layout_edges: Vec<LayoutEdge> = diagram
+        .transitions
+        .iter()
+        .zip(label_sizes.iter())
+        .map(|(tr, label)| LayoutEdge {
+            from: tr.from,
+            to: tr.to,
+            label: *label,
+        })
+        .collect();
+    let result = layered::layout(
+        &layout_nodes,
+        &layout_edges,
+        &LayoutConfig {
+            direction: if diagram.left_to_right {
+                Direction::LeftToRight
+            } else {
+                Direction::TopToBottom
+            },
+            node_gap: gap_x,
+            layer_gap: 56.0,
+            margin: padding,
+            sweeps: 8,
+        },
+    );
+
+    let total_w = clamp_finite(result.width, 220.0, 1.0, f64::MAX).max(220.0);
+    let total_h = clamp_finite(result.height + title_h, 1.0, 1.0, f64::MAX);
 
     let mut svg = String::new();
     let mut elements = Vec::new();
@@ -240,20 +315,32 @@ fn render_state_svg(
         );
     }
 
-    // Transitions
-    for (i, tr) in diagram.transitions.iter().enumerate() {
-        let x1 = centers[tr.from];
-        let x2 = centers[tr.to];
-        let (sx, ex) = if tr.to > tr.from {
-            (x1 + widths[tr.from] / 2.0, x2 - widths[tr.to] / 2.0)
-        } else {
-            (x1 - widths[tr.from] / 2.0, x2 + widths[tr.to] / 2.0)
-        };
+    for (i, (tr, route)) in diagram
+        .transitions
+        .iter()
+        .zip(result.edges.iter())
+        .enumerate()
+    {
+        let points: Vec<(f64, f64)> = route
+            .points
+            .iter()
+            .map(|&(x, y)| {
+                (
+                    clamp_finite(x, 0.0, 0.0, total_w),
+                    clamp_finite(y + title_h, 0.0, 0.0, total_h),
+                )
+            })
+            .collect();
+        let point_string = points
+            .iter()
+            .map(|(x, y)| format!("{x:.1},{y:.1}"))
+            .collect::<Vec<_>>()
+            .join(" ");
         let tr_id = format!("transition-{}", i + 1);
         let attrs = element_attrs(&tr_id, "transition", tr.source_line);
         let _ = writeln!(
             svg,
-            r#"  <line x1="{sx:.1}" y1="{cy:.1}" x2="{ex:.1}" y2="{cy:.1}" stroke="{accent}" stroke-width="1.5" marker-end="url(#puml-state-arrow)"{attrs}/>"#,
+            r#"  <polyline points="{point_string}" fill="none" stroke="{accent}" stroke-width="1.5" marker-end="url(#puml-state-arrow)"{attrs}/>"#,
             accent = escape_xml(&theme.accent),
         );
         elements.push(RenderedElement {
@@ -265,62 +352,81 @@ fn render_state_svg(
             } else {
                 Some(tr.label.clone())
             },
-            bounds: Some(line_bounds(sx, cy, ex, cy, 6.0)),
+            bounds: Some(polyline_bounds(&points, 6.0)),
         });
-        if !tr.label.is_empty() {
-            let mid = (sx + ex) / 2.0;
+
+        if let (Some((label_w, label_h)), Some((cx, cy))) =
+            (label_sizes.get(i).copied().flatten(), route.label_center)
+        {
+            let cx = clamp_finite(cx, 0.0, 0.0, total_w);
+            let cy = clamp_finite(cy + title_h, 0.0, 0.0, total_h);
+            let lx = clamp_finite(cx - label_w / 2.0, 0.0, 0.0, total_w);
+            let ly = clamp_finite(cy - label_h / 2.0, 0.0, 0.0, total_h);
             let _ = writeln!(
                 svg,
-                r#"  <text x="{mid:.1}" y="{:.1}" text-anchor="middle" font-size="{fs:.1}" fill="{text}">{label}</text>"#,
-                cy - 8.0,
-                fs = theme.font_size - 2.0,
+                r#"  <rect x="{lx:.1}" y="{ly:.1}" width="{label_w:.1}" height="{label_h:.1}" fill="{bg}"/>"#,
+                bg = escape_xml(&theme.background),
+            );
+            let _ = writeln!(
+                svg,
+                r#"  <text x="{cx:.1}" y="{:.1}" text-anchor="middle" font-size="{fs:.1}" fill="{text}">{label}</text>"#,
+                cy + label_style.font_size as f64 * 0.35,
+                fs = label_style.font_size,
                 text = escape_xml(&theme.text),
                 label = escape_xml(&tr.label),
             );
         }
     }
 
-    // State nodes
-    for (i, ((state, &w), &cx)) in diagram
-        .states
-        .iter()
-        .zip(widths.iter())
-        .zip(centers.iter())
-        .enumerate()
-    {
+    for (i, (state, pos)) in diagram.states.iter().zip(result.nodes.iter()).enumerate() {
+        let x = clamp_finite(pos.x, 0.0, 0.0, total_w);
+        let y = clamp_finite(pos.y + title_h, 0.0, 0.0, total_h);
+        let w = widths.get(i).copied().unwrap_or(endpoint_size);
+        let h = heights.get(i).copied().unwrap_or(box_h);
         let state_id = format!("state-{}", i + 1);
+        let attrs = element_attrs(&state_id, "state", state.source_line);
+
         if state.is_endpoint {
+            let cx = clamp_finite(x + w / 2.0, 0.0, 0.0, total_w);
+            let cy = clamp_finite(y + h / 2.0, 0.0, 0.0, total_h);
+            let r = (w.min(h) / 2.0).max(1.0);
             let _ = writeln!(
                 svg,
-                r#"  <circle cx="{cx:.1}" cy="{cy:.1}" r="10" fill="{text}"/>"#,
+                r#"  <circle cx="{cx:.1}" cy="{cy:.1}" r="{r:.1}" fill="{text}"{attrs}/>"#,
                 text = escape_xml(&theme.text),
-            );
-        } else {
-            let x = cx - w / 2.0;
-            let y = cy - box_h / 2.0;
-            let attrs = element_attrs(&state_id, "state", state.source_line);
-            let _ = writeln!(
-                svg,
-                r#"  <rect x="{x:.1}" y="{y:.1}" width="{w:.1}" height="{box_h:.1}" rx="10" fill="{surface}" stroke="{border}" stroke-width="1.5"{attrs}/>"#,
-                surface = escape_xml(&theme.surface),
-                border = escape_xml(&theme.border),
             );
             elements.push(RenderedElement {
                 id: state_id,
                 kind: "state".to_string(),
                 source_line: state.source_line,
                 label: Some(state.label.clone()),
-                bounds: Some(rect_bounds(x, y, w, box_h)),
+                bounds: Some(rect_bounds(cx - r, cy - r, r * 2.0, r * 2.0)),
             });
-            let _ = writeln!(
-                svg,
-                r#"  <text x="{cx:.1}" y="{:.1}" text-anchor="middle" font-size="{fs:.1}" font-weight="600" fill="{text}">{label}</text>"#,
-                cy + 4.5,
-                fs = theme.font_size,
-                text = escape_xml(&theme.text),
-                label = escape_xml(&state.label),
-            );
+            continue;
         }
+
+        let _ = writeln!(
+            svg,
+            r#"  <rect x="{x:.1}" y="{y:.1}" width="{w:.1}" height="{h:.1}" rx="10" fill="{surface}" stroke="{border}" stroke-width="1.5"{attrs}/>"#,
+            surface = escape_xml(&theme.surface),
+            border = escape_xml(&theme.border),
+        );
+        elements.push(RenderedElement {
+            id: state_id,
+            kind: "state".to_string(),
+            source_line: state.source_line,
+            label: Some(state.label.clone()),
+            bounds: Some(rect_bounds(x, y, w, h)),
+        });
+        let _ = writeln!(
+            svg,
+            r#"  <text x="{:.1}" y="{:.1}" text-anchor="middle" font-size="{fs:.1}" font-weight="600" fill="{text}">{label}</text>"#,
+            x + w / 2.0,
+            y + h / 2.0 + 4.5,
+            fs = theme.font_size,
+            text = escape_xml(&theme.text),
+            label = escape_xml(&state.label),
+        );
     }
 
     svg.push_str("</svg>\n");

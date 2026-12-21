@@ -107,27 +107,3 @@ pub(crate) fn clamp_finite(value: f64, fallback: f64, min: f64, max: f64) -> f64
 }
 
 const MAX_COORD: f64 = 1_000_000_000.0;
-
-/// Returns the point on the perimeter of a centered rectangle `(cx, cy, w, h)`
-/// lying on the ray from `(cx, cy)` toward `(tx, ty)`.
-pub(crate) fn clip_line_to_rect(cx: f64, cy: f64, w: f64, h: f64, tx: f64, ty: f64) -> (f64, f64) {
-    let dx = tx - cx;
-    let dy = ty - cy;
-    if dx.abs() < f64::EPSILON && dy.abs() < f64::EPSILON {
-        return (cx, cy);
-    }
-    let hw = w / 2.0;
-    let hh = h / 2.0;
-    let sx = if dx.abs() > f64::EPSILON {
-        hw / dx.abs()
-    } else {
-        f64::INFINITY
-    };
-    let sy = if dy.abs() > f64::EPSILON {
-        hh / dy.abs()
-    } else {
-        f64::INFINITY
-    };
-    let t = sx.min(sy);
-    (cx + dx * t, cy + dy * t)
-}
