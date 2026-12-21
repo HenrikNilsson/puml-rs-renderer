@@ -2,7 +2,10 @@
 
 use std::fmt::Write as _;
 
-use crate::svg::{element_attrs, escape_xml, estimate_width, line_bounds, rect_bounds};
+use crate::layered::{self, Direction, LayoutConfig, LayoutEdge, LayoutNode};
+use crate::svg::{
+    clamp_finite, element_attrs, escape_xml, estimate_width, polyline_bounds, rect_bounds,
+};
 use crate::{DiagramTheme, MeasureWidthFn, RenderError, RenderWarning, RenderedElement, TextStyle};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -195,6 +198,11 @@ fn render_internal(
         font_size: theme.font_size - 1.5,
         font_weight: "normal",
     };
+    let label_style = TextStyle {
+        font_family: &theme.font_family,
+        font_size: (theme.font_size - 2.0).max(1.0),
+        font_weight: "normal",
+    };
 
     let mut widths = Vec::with_capacity(entities.len());
     let mut heights = Vec::with_capacity(entities.len());
@@ -207,17 +215,58 @@ fn render_internal(
         heights.push(header_h + (ent.attributes.len() as f64 * row_h + 12.0).max(18.0));
     }
 
-    let mut xs = Vec::with_capacity(entities.len());
-    let mut cursor_x = padding;
-    let y = padding + title_h + 12.0;
-    let mut max_h = 0.0_f64;
-    for (&w, &h) in widths.iter().zip(heights.iter()) {
-        xs.push(cursor_x);
-        cursor_x += w + gap_x;
-        max_h = max_h.max(h);
-    }
-    let total_w = (cursor_x - gap_x + padding).max(220.0);
-    let total_h = y + max_h + padding;
+    // The label size is used for both the dummy node and the drawn background
+    // rectangle, so text never sits underneath the relation line.
+    let label_sizes: Vec<Option<(f64, f64)>> = relations
+        .iter()
+        .map(|rel| {
+            if rel.label.is_empty() {
+                None
+            } else {
+                Some((
+                    estimate_width(&rel.label, &label_style, measure_width) + 12.0,
+                    label_style.font_size as f64 + 8.0,
+                ))
+            }
+        })
+        .collect();
+
+    let layout_nodes: Vec<LayoutNode> = widths
+        .iter()
+        .zip(heights.iter())
+        .map(|(&width, &height)| LayoutNode { width, height })
+        .collect();
+    let layout_edges: Vec<LayoutEdge> = relations
+        .iter()
+        .zip(label_sizes.iter())
+        .map(|(rel, label)| LayoutEdge {
+            from: rel.from,
+            to: rel.to,
+            label: *label,
+        })
+        .collect();
+    let direction = if source
+        .lines()
+        .any(|line| line.trim().eq_ignore_ascii_case("left to right direction"))
+    {
+        Direction::LeftToRight
+    } else {
+        Direction::TopToBottom
+    };
+    let result = layered::layout(
+        &layout_nodes,
+        &layout_edges,
+        &LayoutConfig {
+            direction,
+            node_gap: gap_x,
+            layer_gap: 56.0,
+            margin: padding,
+            sweeps: 8,
+        },
+    );
+
+    let total_w = clamp_finite(result.width, 220.0, 1.0, f64::MAX).max(220.0);
+    let total_h = clamp_finite(result.height + title_h, 1.0, 1.0, f64::MAX);
 
     let mut svg = String::new();
     let mut elements = Vec::new();
@@ -244,16 +293,27 @@ fn render_internal(
         );
     }
 
-    for (i, rel) in relations.iter().enumerate() {
-        let x1 = xs[rel.from] + widths[rel.from] / 2.0;
-        let y1 = y + heights[rel.from] / 2.0;
-        let x2 = xs[rel.to] + widths[rel.to] / 2.0;
-        let y2 = y + heights[rel.to] / 2.0;
+    for (i, (rel, route)) in relations.iter().zip(result.edges.iter()).enumerate() {
+        let points: Vec<(f64, f64)> = route
+            .points
+            .iter()
+            .map(|&(x, y)| {
+                (
+                    clamp_finite(x, 0.0, 0.0, total_w),
+                    clamp_finite(y + title_h, 0.0, 0.0, total_h),
+                )
+            })
+            .collect();
+        let point_string = points
+            .iter()
+            .map(|(x, y)| format!("{x:.1},{y:.1}"))
+            .collect::<Vec<_>>()
+            .join(" ");
         let rel_id = format!("er-relation-{}", i + 1);
         let attrs = element_attrs(&rel_id, "relation", rel.source_line);
         let _ = writeln!(
             svg,
-            r#"  <line x1="{x1:.1}" y1="{y1:.1}" x2="{x2:.1}" y2="{y2:.1}" stroke="{accent}" stroke-width="1.5"{attrs}/>"#,
+            r#"  <polyline points="{point_string}" fill="none" stroke="{accent}" stroke-width="1.5"{attrs}/>"#,
             accent = escape_xml(&theme.accent),
         );
         elements.push(RenderedElement {
@@ -265,28 +325,36 @@ fn render_internal(
             } else {
                 Some(rel.label.clone())
             },
-            bounds: Some(line_bounds(x1, y1, x2, y2, 6.0)),
+            bounds: Some(polyline_bounds(&points, 6.0)),
         });
-        if !rel.label.is_empty() {
+        if let (Some((label_w, label_h)), Some((cx, cy))) =
+            (label_sizes.get(i).copied().flatten(), route.label_center)
+        {
+            let cx = clamp_finite(cx, 0.0, 0.0, total_w);
+            let cy = clamp_finite(cy + title_h, 0.0, 0.0, total_h);
+            let lx = clamp_finite(cx - label_w / 2.0, 0.0, 0.0, total_w);
+            let ly = clamp_finite(cy - label_h / 2.0, 0.0, 0.0, total_h);
             let _ = writeln!(
                 svg,
-                r#"  <text x="{:.1}" y="{:.1}" text-anchor="middle" font-size="{fs:.1}" fill="{text}">{label}</text>"#,
-                (x1 + x2) / 2.0,
-                (y1 + y2) / 2.0 - 6.0,
-                fs = theme.font_size - 2.0,
+                r#"  <rect x="{lx:.1}" y="{ly:.1}" width="{label_w:.1}" height="{label_h:.1}" fill="{bg}"/>"#,
+                bg = escape_xml(&theme.background),
+            );
+            let _ = writeln!(
+                svg,
+                r#"  <text x="{cx:.1}" y="{:.1}" text-anchor="middle" font-size="{fs:.1}" fill="{text}">{label}</text>"#,
+                cy + label_style.font_size as f64 * 0.35,
+                fs = label_style.font_size,
                 text = escape_xml(&theme.text),
                 label = escape_xml(&rel.label),
             );
         }
     }
 
-    for (i, (((ent, &x), &w), &h)) in entities
-        .iter()
-        .zip(xs.iter())
-        .zip(widths.iter())
-        .zip(heights.iter())
-        .enumerate()
-    {
+    for (i, (ent, pos)) in entities.iter().zip(result.nodes.iter()).enumerate() {
+        let x = clamp_finite(pos.x, 0.0, 0.0, total_w);
+        let y = clamp_finite(pos.y + title_h, 0.0, 0.0, total_h);
+        let w = widths.get(i).copied().unwrap_or(110.0);
+        let h = heights.get(i).copied().unwrap_or(header_h + 30.0);
         let entity_id = format!("entity-{}", i + 1);
         let attrs = element_attrs(&entity_id, "entity", ent.source_line);
         let _ = writeln!(
@@ -302,12 +370,11 @@ fn render_internal(
             label: Some(ent.name.clone()),
             bounds: Some(rect_bounds(x, y, w, h)),
         });
+        let header_y = clamp_finite(y + header_h, 0.0, 0.0, total_h);
+        let right = clamp_finite(x + w, 0.0, 0.0, total_w);
         let _ = writeln!(
             svg,
-            r#"  <line x1="{x:.1}" y1="{:.1}" x2="{:.1}" y2="{:.1}" stroke="{border}" stroke-width="1.1"/>"#,
-            y + header_h,
-            x + w,
-            y + header_h,
+            r#"  <line x1="{x:.1}" y1="{header_y:.1}" x2="{right:.1}" y2="{header_y:.1}" stroke="{border}" stroke-width="1.1"/>"#,
             border = escape_xml(&theme.border),
         );
         let _ = writeln!(
@@ -321,15 +388,16 @@ fn render_internal(
         );
         let mut ay = y + header_h + 16.0;
         for attr in &ent.attributes {
+            let text_y = clamp_finite(ay, 0.0, 0.0, total_h);
             let _ = writeln!(
                 svg,
-                r#"  <text x="{:.1}" y="{ay:.1}" font-size="{fs:.1}" fill="{text}">{label}</text>"#,
+                r#"  <text x="{:.1}" y="{text_y:.1}" font-size="{fs:.1}" fill="{text}">{label}</text>"#,
                 x + 12.0,
-                fs = theme.font_size - 1.5,
+                fs = normal_style.font_size,
                 text = escape_xml(&theme.text),
                 label = escape_xml(attr),
             );
-            ay += row_h;
+            ay = clamp_finite(ay + row_h, 0.0, 0.0, total_h);
         }
     }
 

@@ -12,6 +12,7 @@ mod component;
 mod data;
 mod er;
 mod gantt;
+mod layered;
 mod mindmap;
 mod sequence;
 mod state;

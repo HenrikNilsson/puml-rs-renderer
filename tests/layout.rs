@@ -1,0 +1,130 @@
+use puml_rs::{DiagramKind, DiagramTheme, render_with_report};
+
+fn assert_matching_tags(svg: &str) {
+    let bytes = svg.as_bytes();
+    let mut i = 0;
+    let mut stack: Vec<&str> = Vec::new();
+
+    while i < bytes.len() {
+        if bytes[i] != b'<' {
+            i += 1;
+            continue;
+        }
+        i += 1;
+        let closing = i < bytes.len() && bytes[i] == b'/';
+        if closing {
+            i += 1;
+        }
+        let name_start = i;
+        while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'-') {
+            i += 1;
+        }
+        assert!(i > name_start, "malformed tag in SVG: {svg}");
+        let name = &svg[name_start..i];
+
+        let mut self_closing = false;
+        while i < bytes.len() && bytes[i] != b'>' {
+            if bytes[i] == b'/' && bytes.get(i + 1).is_some_and(|b| *b == b'>') {
+                self_closing = true;
+            }
+            i += 1;
+        }
+        assert!(i < bytes.len(), "unterminated tag in SVG: {svg}");
+        i += 1;
+
+        if closing {
+            let opened = stack.pop();
+            assert_eq!(opened, Some(name), "mismatched closing tag </{name}>");
+        } else if !self_closing {
+            stack.push(name);
+        }
+    }
+
+    assert!(stack.is_empty(), "unclosed tags: {stack:?}");
+}
+
+fn er_source(direction: bool) -> String {
+    let mut source = String::from("@startuml\ntitle Inventory\n");
+    for i in 0..12 {
+        source.push_str(&format!("entity E{i} {{\nid{i}: Int\n}}\n"));
+    }
+    for i in 0..11 {
+        source.push_str(&format!("E{i} ||--o{{ E{} : rel{i}\n", i + 1));
+    }
+    if direction {
+        source.push_str("left to right direction\n");
+    }
+    source.push_str("@enduml");
+    source
+}
+
+#[test]
+fn er_large_diagram_renders_deterministically() {
+    let source = er_source(false);
+    let theme = DiagramTheme::default();
+
+    let first = render_with_report(&source, &theme, None).expect("render ER diagram");
+    let second = render_with_report(&source, &theme, None).expect("render ER diagram");
+
+    assert_eq!(first.diagram_kind, DiagramKind::Er);
+    assert!(first.svg.starts_with("<svg"));
+    assert!(first.svg.ends_with("</svg>\n"));
+    assert_matching_tags(&first.svg);
+    assert_eq!(first.svg, second.svg);
+    assert!(!first.svg.contains("NaN"));
+    assert!(!first.svg.contains("inf"));
+
+    for i in 0..12 {
+        let name = format!("E{i}");
+        assert!(
+            first.svg.contains(&format!(">{name}</text>")),
+            "missing entity label {name}"
+        );
+        let attr = format!("id{i}: Int");
+        assert!(
+            first.svg.contains(&format!(">{attr}</text>")),
+            "missing attribute label {attr}"
+        );
+    }
+    for i in 0..11 {
+        let label = format!("rel{i}");
+        assert!(first.svg.contains(&format!(">{label}</text>")));
+    }
+
+    let entities = first
+        .elements
+        .iter()
+        .filter(|element| element.kind == "entity")
+        .count();
+    let relations = first
+        .elements
+        .iter()
+        .filter(|element| element.kind == "relation")
+        .count();
+    assert_eq!(entities, 12);
+    assert_eq!(relations, 11);
+    assert!(
+        first
+            .elements
+            .iter()
+            .all(|element| element.bounds.is_some())
+    );
+}
+
+#[test]
+fn er_left_to_right_direction_is_used() {
+    let theme = DiagramTheme::default();
+    let top_to_bottom = render_with_report(&er_source(false), &theme, None)
+        .expect("render top-to-bottom ER diagram");
+    let left_to_right = render_with_report(&er_source(true), &theme, None)
+        .expect("render left-to-right ER diagram");
+
+    assert_matching_tags(&left_to_right.svg);
+    assert_eq!(left_to_right.svg, {
+        let again = render_with_report(&er_source(true), &theme, None)
+            .expect("render left-to-right ER diagram");
+        again.svg
+    });
+    assert_ne!(top_to_bottom.svg, left_to_right.svg);
+    assert!(left_to_right.view_box.is_some());
+}

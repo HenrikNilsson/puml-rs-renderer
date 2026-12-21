@@ -70,6 +70,44 @@ pub(crate) fn line_bounds(x1: f64, y1: f64, x2: f64, y2: f64, padding: f64) -> S
     }
 }
 
+/// Hit-test bounds for a polyline. Degenerate lines still produce a 1x1 box.
+pub(crate) fn polyline_bounds(points: &[(f64, f64)], padding: f64) -> SvgRect {
+    let mut xs = points
+        .iter()
+        .map(|(x, _)| clamp_finite(*x, 0.0, -MAX_COORD, MAX_COORD));
+    let mut ys = points
+        .iter()
+        .map(|(_, y)| clamp_finite(*y, 0.0, -MAX_COORD, MAX_COORD));
+    let (Some(mut left), Some(mut top)) = (xs.next(), ys.next()) else {
+        return rect_bounds(0.0, 0.0, 1.0, 1.0);
+    };
+    let mut right = left;
+    let mut bottom = top;
+    for x in xs {
+        left = left.min(x);
+        right = right.max(x);
+    }
+    for y in ys {
+        top = top.min(y);
+        bottom = bottom.max(y);
+    }
+    let padding = clamp_finite(padding, 0.0, 0.0, MAX_COORD);
+    SvgRect {
+        x: left - padding,
+        y: top - padding,
+        width: (right - left + padding * 2.0).max(1.0),
+        height: (bottom - top + padding * 2.0).max(1.0),
+    }
+}
+
+/// Replaces non-finite measurements with `fallback` and clamps to a safe range.
+pub(crate) fn clamp_finite(value: f64, fallback: f64, min: f64, max: f64) -> f64 {
+    let value = if value.is_finite() { value } else { fallback };
+    value.clamp(min, max)
+}
+
+const MAX_COORD: f64 = 1_000_000_000.0;
+
 /// Returns the point on the perimeter of a centered rectangle `(cx, cy, w, h)`
 /// lying on the ray from `(cx, cy)` toward `(tx, ty)`.
 pub(crate) fn clip_line_to_rect(cx: f64, cy: f64, w: f64, h: f64, tx: f64, ty: f64) -> (f64, f64) {
