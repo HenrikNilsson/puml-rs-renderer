@@ -225,12 +225,52 @@ fn add_state(
     item
 }
 
+fn resolve_qualified_item(
+    name: &str,
+    states: &[StateNode],
+    clusters: &[StateCluster],
+) -> Option<usize> {
+    let mut parts = name.split('.').map(str::trim).filter(|p| !p.is_empty());
+    let first = parts.next()?;
+    let rest: Vec<&str> = parts.collect();
+    if rest.is_empty() {
+        return None;
+    }
+
+    let mut scope = clusters
+        .iter()
+        .position(|c| c.name == first && c.parent.is_none())?;
+    for segment in &rest[..rest.len().saturating_sub(1)] {
+        scope = clusters
+            .iter()
+            .position(|c| c.name == *segment && c.parent == Some(scope))?;
+    }
+    let leaf = rest.last()?;
+    if let Some(idx) = states
+        .iter()
+        .position(|s| s.id == *leaf && s.container == Some(scope))
+    {
+        return Some(states[idx].item);
+    }
+    if let Some(idx) = clusters
+        .iter()
+        .position(|c| c.name == *leaf && c.parent == Some(scope))
+    {
+        return Some(clusters[idx].item);
+    }
+    None
+}
+
 fn resolve_item(
     name: &str,
     container: Option<usize>,
     states: &[StateNode],
     clusters: &[StateCluster],
 ) -> Option<usize> {
+    if let Some(item) = resolve_qualified_item(name, states, clusters) {
+        return Some(item);
+    }
+
     let mut scope = container;
     for _ in 0..=clusters.len() {
         if let Some(idx) = states
@@ -249,6 +289,24 @@ fn resolve_item(
         scope = clusters.get(cluster).and_then(|c| c.parent);
     }
     None
+}
+
+fn qualified_container(name: &str, clusters: &[StateCluster]) -> Option<(String, Option<usize>)> {
+    let mut parts = name.split('.').map(str::trim).filter(|p| !p.is_empty());
+    let first = parts.next()?;
+    let rest: Vec<&str> = parts.collect();
+    if rest.is_empty() {
+        return None;
+    }
+    let mut scope = clusters
+        .iter()
+        .position(|c| c.name == first && c.parent.is_none())?;
+    for segment in &rest[..rest.len().saturating_sub(1)] {
+        scope = clusters
+            .iter()
+            .position(|c| c.name == *segment && c.parent == Some(scope))?;
+    }
+    Some(((*rest.last()?).to_string(), Some(scope)))
 }
 
 fn item_chain(
@@ -353,7 +411,11 @@ fn parse_state_diagram(source: &str) -> Result<StateDiagram, RenderError> {
         }
 
         if line == "}" {
-            open.pop();
+            if open.pop().is_none() {
+                return Err(RenderError::Unsupported(format!(
+                    "unexpected closing brace on line {line_no}"
+                )));
+            }
             continue;
         }
 
@@ -428,23 +490,31 @@ fn parse_state_diagram(source: &str) -> Result<StateDiagram, RenderError> {
             let container = open.last().copied();
             let from = match resolve_item(lhs, container, &states, &clusters) {
                 Some(item) => item,
-                None => add_state(
-                    NewState::new(lhs, None, Some(line_no), container),
-                    &mut states,
-                    &mut items,
-                    &mut clusters,
-                    &mut root_children,
-                ),
+                None => {
+                    let (leaf, owner) = qualified_container(lhs, &clusters)
+                        .unwrap_or_else(|| (lhs.to_string(), container));
+                    add_state(
+                        NewState::new(&leaf, None, Some(line_no), owner),
+                        &mut states,
+                        &mut items,
+                        &mut clusters,
+                        &mut root_children,
+                    )
+                }
             };
             let to = match resolve_item(rhs, container, &states, &clusters) {
                 Some(item) => item,
-                None => add_state(
-                    NewState::new(rhs, None, Some(line_no), container),
-                    &mut states,
-                    &mut items,
-                    &mut clusters,
-                    &mut root_children,
-                ),
+                None => {
+                    let (leaf, owner) = qualified_container(rhs, &clusters)
+                        .unwrap_or_else(|| (rhs.to_string(), container));
+                    add_state(
+                        NewState::new(&leaf, None, Some(line_no), owner),
+                        &mut states,
+                        &mut items,
+                        &mut clusters,
+                        &mut root_children,
+                    )
+                }
             };
             let transition = transitions.len();
             transitions.push(Transition {
@@ -654,8 +724,7 @@ fn render_state_svg(
     let mut elements = Vec::new();
     let _ = writeln!(
         svg,
-        r#"<svg xmlns="http://www.w3.org/2000/svg" width="{total_w:.1}" height="{total_h:.1}" viewBox="0 0 {total_w:.1} {total_h:.1}" font-family="{font}">"#,
-        font = escape_xml(&theme.font_family),
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="{total_w:.1}" height="{total_h:.1}" viewBox="0 0 {total_w:.1} {total_h:.1}" preserveAspectRatio="xMinYMin meet">"#,
     );
     let _ = writeln!(
         svg,
@@ -730,7 +799,52 @@ fn render_state_svg(
         .zip(result.edges.iter())
         .enumerate()
     {
-        let points: Vec<(f64, f64)> = route
+        // For cross-cluster edges, adjust endpoints to point at actual states.
+        let adjusted = {
+            let from_state_idx = match diagram.items.get(tr.from) {
+                Some(ItemRef::State(idx)) => Some(*idx),
+                _ => None,
+            };
+            let to_state_idx = match diagram.items.get(tr.to) {
+                Some(ItemRef::State(idx)) => Some(*idx),
+                _ => None,
+            };
+            let is_cross = match (from_state_idx, to_state_idx) {
+                (Some(a), Some(b)) => {
+                    diagram.states.get(a).map(|s| s.container)
+                        != diagram.states.get(b).map(|s| s.container)
+                }
+                _ => false,
+            };
+            if is_cross {
+                let src_compact = state_compact.get(tr.from).copied().unwrap_or(0);
+                let tgt_compact = state_compact.get(tr.to).copied().unwrap_or(0);
+                let src_pos = result
+                    .nodes
+                    .get(src_compact)
+                    .copied()
+                    .unwrap_or(NodePos { x: 0.0, y: 0.0 });
+                let tgt_pos = result
+                    .nodes
+                    .get(tgt_compact)
+                    .copied()
+                    .unwrap_or(NodePos { x: 0.0, y: 0.0 });
+                crate::layered::adjust_edge_endpoints(
+                    route,
+                    src_pos.x,
+                    src_pos.y,
+                    widths.get(tr.from).copied().unwrap_or(100.0),
+                    heights.get(tr.from).copied().unwrap_or(50.0),
+                    tgt_pos.x,
+                    tgt_pos.y,
+                    widths.get(tr.to).copied().unwrap_or(100.0),
+                    heights.get(tr.to).copied().unwrap_or(50.0),
+                )
+            } else {
+                route.clone()
+            }
+        };
+        let points: Vec<(f64, f64)> = adjusted
             .points
             .iter()
             .map(|&(x, y)| {

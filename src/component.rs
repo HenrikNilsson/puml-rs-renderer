@@ -46,12 +46,15 @@ pub(crate) fn looks_like_component_or_usecase(source: &str) -> bool {
         if line.starts_with("component ")
             || line.starts_with("node ")
             || line.starts_with("cloud ")
+            || line.starts_with("queue ")
             || line.starts_with("frame ")
             || line.starts_with("package ")
             || line.starts_with("folder ")
             || line.starts_with("artifact ")
             || line.starts_with("usecase ")
             || line.starts_with("object ")
+            || line.starts_with("database ")
+            || line.starts_with("actor ")
             || (line.starts_with('[') && line.contains(']'))
             || (line.starts_with('(') && line.contains(')'))
         {
@@ -279,8 +282,7 @@ fn render_internal(
     let mut elements = Vec::new();
     let _ = writeln!(
         svg,
-        r#"<svg xmlns="http://www.w3.org/2000/svg" width="{total_w:.1}" height="{total_h:.1}" viewBox="0 0 {total_w:.1} {total_h:.1}" font-family="{font}">"#,
-        font = escape_xml(&theme.font_family),
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="{total_w:.1}" height="{total_h:.1}" viewBox="0 0 {total_w:.1} {total_h:.1}" preserveAspectRatio="xMinYMin meet">"#,
     );
     let _ = writeln!(
         svg,
@@ -426,6 +428,7 @@ fn strip_node_keyword(line: &str) -> Option<(Shape, &str)> {
         ("component ", Shape::Box),
         ("node ", Shape::Box),
         ("cloud ", Shape::Oval),
+        ("queue ", Shape::Box),
         ("frame ", Shape::Box),
         ("package ", Shape::Box),
         ("folder ", Shape::Box),
@@ -443,7 +446,7 @@ fn strip_node_keyword(line: &str) -> Option<(Shape, &str)> {
 }
 
 fn split_edge(line: &str) -> Option<(&str, &str)> {
-    for op in ["-->", "->", "..>", "--", "->"] {
+    for op in ["-->", "->", "..>", "--"] {
         if let Some((lhs, rhs)) = line.split_once(op) {
             return Some((lhs.trim(), rhs.trim()));
         }

@@ -735,8 +735,7 @@ fn render_class_svg(
     let mut elements: Vec<crate::RenderedElement> = Vec::new();
     let _ = writeln!(
         svg,
-        r#"<svg xmlns="http://www.w3.org/2000/svg" width="{total_w:.1}" height="{total_h:.1}" viewBox="0 0 {total_w:.1} {total_h:.1}" font-family="{font}">"#,
-        font = escape_xml(&theme.font_family),
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="{total_w:.1}" height="{total_h:.1}" viewBox="0 0 {total_w:.1} {total_h:.1}" preserveAspectRatio="xMinYMin meet">"#,
     );
     let _ = writeln!(
         svg,
@@ -838,7 +837,35 @@ fn render_class_svg(
         let Some(route) = result.edges.get(i) else {
             continue;
         };
-        let points: Vec<(f64, f64)> = route
+        // For cross-cluster edges, adjust endpoints to point at actual nodes.
+        let adjusted = if diagram.classes[rel.from].container != diagram.classes[rel.to].container {
+            let src_compact = class_compact.get(rel.from).copied().unwrap_or(0);
+            let tgt_compact = class_compact.get(rel.to).copied().unwrap_or(0);
+            let src_pos = result
+                .nodes
+                .get(src_compact)
+                .copied()
+                .unwrap_or(NodePos { x: 0.0, y: 0.0 });
+            let tgt_pos = result
+                .nodes
+                .get(tgt_compact)
+                .copied()
+                .unwrap_or(NodePos { x: 0.0, y: 0.0 });
+            crate::layered::adjust_edge_endpoints(
+                route,
+                src_pos.x,
+                src_pos.y,
+                widths.get(rel.from).copied().unwrap_or(100.0),
+                heights.get(rel.from).copied().unwrap_or(50.0),
+                tgt_pos.x,
+                tgt_pos.y,
+                widths.get(rel.to).copied().unwrap_or(100.0),
+                heights.get(rel.to).copied().unwrap_or(50.0),
+            )
+        } else {
+            route.clone()
+        };
+        let points: Vec<(f64, f64)> = adjusted
             .points
             .iter()
             .map(|&(x, y)| {

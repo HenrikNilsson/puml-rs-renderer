@@ -30,7 +30,6 @@ struct ErRenderOutput {
 }
 
 pub(crate) fn looks_like_er_diagram(source: &str) -> bool {
-    let mut has_entity = false;
     let mut has_er_relation = false;
 
     for raw in source.lines() {
@@ -47,7 +46,9 @@ pub(crate) fn looks_like_er_diagram(source: &str) -> bool {
         }
 
         if line.starts_with("entity ") {
-            has_entity = true;
+            // `entity` alone is ambiguous (sequence participants can be entities).
+            // ER classification requires cardinality/relation syntax below.
+            continue;
         }
 
         if line.contains("||--")
@@ -66,9 +67,8 @@ pub(crate) fn looks_like_er_diagram(source: &str) -> bool {
         }
     }
 
-    // `entity` alone is ambiguous (sequence participants can be entities).
     // Require ER cardinality/relation syntax to classify as ER.
-    has_er_relation && (has_entity || true)
+    has_er_relation
 }
 
 fn get_or_add(entities: &mut Vec<Entity>, name: &str, source_line: Option<usize>) -> usize {
@@ -272,8 +272,7 @@ fn render_internal(
     let mut elements = Vec::new();
     let _ = writeln!(
         svg,
-        r#"<svg xmlns="http://www.w3.org/2000/svg" width="{total_w:.1}" height="{total_h:.1}" viewBox="0 0 {total_w:.1} {total_h:.1}" font-family="{font}">"#,
-        font = escape_xml(&theme.font_family),
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="{total_w:.1}" height="{total_h:.1}" viewBox="0 0 {total_w:.1} {total_h:.1}" preserveAspectRatio="xMinYMin meet">"#,
     );
     let _ = writeln!(
         svg,

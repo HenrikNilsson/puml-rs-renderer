@@ -965,6 +965,7 @@ struct HierarchyLevel<'a> {
     node_sizes: &'a [LayoutNode],
     clusters: &'a [HierarchyCluster],
     cfg: &'a LayoutConfig,
+    inner_cfg: LayoutConfig,
 }
 
 /// Lays out a tree of clusters. Each cluster is laid out on its own first, then
@@ -985,11 +986,14 @@ pub(crate) fn layout_hierarchy(
     root_offset: (f64, f64),
     cfg: &LayoutConfig,
 ) -> HierarchyResult {
+    let mut inner_cfg = *cfg;
+    inner_cfg.margin = 0.0;
     let level = HierarchyLevel {
         node_count: node_sizes.len(),
         node_sizes,
         clusters,
         cfg,
+        inner_cfg,
     };
     let mut sizes = vec![
         ClusterSize {
@@ -1067,7 +1071,8 @@ fn compute_cluster_size(
 
     let nodes = level_nodes(&spec.children, level, sizes);
     let (_, edges) = prepare_edges(&spec.edges, &spec.children);
-    let inner = layout(&nodes, &edges, level.cfg);
+    // Cluster contents are placed at an explicit offset; do not add the outer margin again.
+    let inner = layout(&nodes, &edges, &level.inner_cfg);
     let padding = clamp_finite(spec.padding, 0.0, 0.0, MAX_SIZE);
     let title_height = clamp_finite(spec.title_height, 0.0, 0.0, MAX_SIZE);
     sizes[cluster] = ClusterSize {
@@ -1149,7 +1154,12 @@ fn place_level(
 ) -> (f64, f64) {
     let nodes = level_nodes(items, level, sizes);
     let (originals, prepared) = prepare_edges(edges, items);
-    let layout_result = layout(&nodes, &prepared, level.cfg);
+    let cfg = if depth == 0 {
+        level.cfg
+    } else {
+        &level.inner_cfg
+    };
+    let layout_result = layout(&nodes, &prepared, cfg);
 
     for (local, &item) in items.iter().enumerate() {
         let pos = layout_result.nodes.get(local).copied().unwrap_or(NodePos {
@@ -1220,6 +1230,74 @@ fn translate_route(route: &EdgeRoute, offset: (f64, f64)) -> EdgeRoute {
         label_center: route
             .label_center
             .map(|(x, y)| finite_point(x + offset.0, y + offset.1)),
+    }
+}
+
+/// Adjusts the first and last points of an edge route to connect to the actual
+/// source and target nodes instead of cluster boxes. Used for cross-cluster
+/// edges where the layout produced a cluster-to-cluster route.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn adjust_edge_endpoints(
+    route: &EdgeRoute,
+    src_x: f64,
+    src_y: f64,
+    src_w: f64,
+    src_h: f64,
+    tgt_x: f64,
+    tgt_y: f64,
+    tgt_w: f64,
+    tgt_h: f64,
+) -> EdgeRoute {
+    if route.points.len() < 2 {
+        return route.clone();
+    }
+
+    let mut points = route.points.clone();
+    let src_cx = src_x + src_w / 2.0;
+    let src_cy = src_y + src_h / 2.0;
+    let tgt_cx = tgt_x + tgt_w / 2.0;
+    let tgt_cy = tgt_y + tgt_h / 2.0;
+
+    // Adjust first point (source) to node boundary.
+    let next = points[1];
+    let dx = (next.0 - src_cx).abs();
+    let dy = (next.1 - src_cy).abs();
+    if dy >= dx {
+        if next.1 >= src_cy {
+            points[0] = (src_cx, src_y + src_h);
+        } else {
+            points[0] = (src_cx, src_y);
+        }
+    } else {
+        if next.0 >= src_cx {
+            points[0] = (src_x + src_w, src_cy);
+        } else {
+            points[0] = (src_x, src_cy);
+        }
+    }
+
+    // Adjust last point (target) to node boundary.
+    let last_idx = points.len() - 1;
+    let prev = points[last_idx - 1];
+    let dx = (prev.0 - tgt_cx).abs();
+    let dy = (prev.1 - tgt_cy).abs();
+    if dy >= dx {
+        if prev.1 >= tgt_cy {
+            points[last_idx] = (tgt_cx, tgt_y);
+        } else {
+            points[last_idx] = (tgt_cx, tgt_y + tgt_h);
+        }
+    } else {
+        if prev.0 >= tgt_cx {
+            points[last_idx] = (tgt_x, tgt_cy);
+        } else {
+            points[last_idx] = (tgt_x + tgt_w, tgt_cy);
+        }
+    }
+
+    EdgeRoute {
+        points,
+        label_center: route.label_center,
     }
 }
 

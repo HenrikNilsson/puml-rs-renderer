@@ -95,15 +95,27 @@ pub(crate) fn render_with_report(
     })
 }
 
+fn strip_quotes(s: &str) -> &str {
+    let s = s.strip_prefix('"').unwrap_or(s);
+    s.strip_suffix('"').unwrap_or(s)
+}
+
 fn parse_participant_decl(rest: &str) -> (String, String) {
     let trimmed = rest.trim();
     if let Some((label, id)) = trimmed.split_once(" as ") {
         (
-            id.trim().trim_matches('"').to_string(),
-            label.trim().trim_matches('"').to_string(),
+            id.trim()
+                .trim_start_matches('"')
+                .trim_end_matches('"')
+                .to_string(),
+            label
+                .trim()
+                .trim_start_matches('"')
+                .trim_end_matches('"')
+                .to_string(),
         )
     } else {
-        let name = trimmed.trim_matches('"').to_string();
+        let name = strip_quotes(trimmed).to_string();
         (name.clone(), name)
     }
 }
@@ -394,8 +406,7 @@ fn render_sequence_svg(
     let mut elements: Vec<RenderedElement> = Vec::new();
     let _ = writeln!(
         svg,
-        r#"<svg xmlns="http://www.w3.org/2000/svg" width="{content_width:.1}" height="{height:.1}" viewBox="0 0 {content_width:.1} {height:.1}" font-family="{font}">"#,
-        font = escape_xml(&theme.font_family),
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="{content_width:.1}" height="{height:.1}" viewBox="0 0 {content_width:.1} {height:.1}" preserveAspectRatio="xMinYMin meet">"#,
     );
     let _ = writeln!(
         svg,
