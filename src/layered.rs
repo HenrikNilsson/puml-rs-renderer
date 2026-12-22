@@ -5,7 +5,7 @@
 //! click-to-source metadata. Layout is deterministic: all iterations have fixed
 //! counts and every tie-break falls back to declaration order.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::svg::clamp_finite;
 
@@ -15,6 +15,7 @@ const SELF_LOOP_EXTRA_WIDTH: f64 = 30.0;
 const PARALLEL_OFFSET: f64 = 8.0;
 const DUMMY_GAP: f64 = 10.0;
 const ALIGNMENT_PASSES: usize = 4;
+const MAX_HIERARCHY_DEPTH: usize = 32;
 
 /// Direction the layers flow in.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -906,6 +907,322 @@ fn mirror_result(result: &mut LayoutResult) {
     std::mem::swap(&mut result.width, &mut result.height);
 }
 
+// Hierarchical layout support shared by renderers with packages or composite
+// nodes. Item ids below `node_count` are real renderer nodes; ids at or above
+// `node_count` address `clusters[id - node_count]`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct HierarchyEdge {
+    pub index: usize,
+    pub from: usize,
+    pub to: usize,
+    pub label: Option<(f64, f64)>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct HierarchyCluster {
+    pub children: Vec<usize>,
+    pub edges: Vec<HierarchyEdge>,
+    pub title_height: f64,
+    pub padding: f64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ClusterPlacement {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+    pub content_x: f64,
+    pub content_y: f64,
+}
+
+#[derive(Debug)]
+pub(crate) struct HierarchyResult {
+    pub nodes: Vec<NodePos>,
+    pub clusters: Vec<ClusterPlacement>,
+    pub edges: Vec<EdgeRoute>,
+    pub width: f64,
+    pub height: f64,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ClusterSize {
+    width: f64,
+    height: f64,
+}
+
+/// Lays out a tree of clusters. Each cluster is laid out on its own first, then
+/// treated as one node by its parent. Edge routes are returned in the original
+/// edge order and already translated to absolute coordinates.
+///
+/// An edge is laid out at the innermost cluster that contains both endpoints.
+/// When it crosses a cluster boundary, the cluster is a node at that level, so
+/// the route attaches to the cluster box rather than to an inner child. This
+/// is a deliberate limitation: the renderer does not clip such edges to the
+/// exact point where they leave the inner composite node.
+struct HierarchyLevel<'a> {
+    node_count: usize,
+    node_sizes: &'a [LayoutNode],
+    clusters: &'a [HierarchyCluster],
+    cfg: &'a LayoutConfig,
+}
+
+/// Lays out a tree of clusters. Each cluster is laid out on its own first, then
+/// treated as one node by its parent. Edge routes are returned in the original
+/// edge order and already translated to absolute coordinates.
+///
+/// An edge is laid out at the innermost cluster that contains both endpoints.
+/// When it crosses a cluster boundary, the cluster is a node at that level, so
+/// the route attaches to the cluster box rather than to an inner child. This
+/// is a deliberate limitation: the renderer does not clip such edges to the
+/// exact point where they leave the inner composite node.
+pub(crate) fn layout_hierarchy(
+    node_sizes: &[LayoutNode],
+    clusters: &[HierarchyCluster],
+    root_children: &[usize],
+    root_edges: &[HierarchyEdge],
+    edge_count: usize,
+    root_offset: (f64, f64),
+    cfg: &LayoutConfig,
+) -> HierarchyResult {
+    let level = HierarchyLevel {
+        node_count: node_sizes.len(),
+        node_sizes,
+        clusters,
+        cfg,
+    };
+    let mut sizes = vec![
+        ClusterSize {
+            width: 1.0,
+            height: 1.0,
+        };
+        clusters.len()
+    ];
+    let mut computing = vec![false; clusters.len()];
+    for cluster in 0..clusters.len() {
+        compute_cluster_size(cluster, &level, &mut sizes, &mut computing, 0);
+    }
+
+    let mut result = HierarchyResult {
+        nodes: vec![
+            NodePos {
+                x: root_offset.0,
+                y: root_offset.1,
+            };
+            level.node_count
+        ],
+        clusters: vec![
+            ClusterPlacement {
+                x: root_offset.0,
+                y: root_offset.1,
+                width: 1.0,
+                height: 1.0,
+                content_x: root_offset.0,
+                content_y: root_offset.1,
+            };
+            clusters.len()
+        ],
+        edges: vec![empty_route(); edge_count],
+        width: root_offset.0,
+        height: root_offset.1,
+    };
+
+    let (level_width, level_height) = place_level(
+        root_children,
+        root_edges,
+        root_offset,
+        0,
+        &level,
+        &sizes,
+        &mut result,
+    );
+    result.width = clamp_finite(level_width + root_offset.0, 1.0, 1.0, MAX_COORD);
+    result.height = clamp_finite(level_height + root_offset.1, 1.0, 1.0, MAX_COORD);
+    result
+}
+
+fn compute_cluster_size(
+    cluster: usize,
+    level: &HierarchyLevel<'_>,
+    sizes: &mut [ClusterSize],
+    computing: &mut [bool],
+    depth: usize,
+) {
+    let Some(spec) = level.clusters.get(cluster) else {
+        return;
+    };
+    if computing.get(cluster).copied().unwrap_or(true) || depth > MAX_HIERARCHY_DEPTH {
+        return;
+    }
+    computing[cluster] = true;
+
+    for &child in &spec.children {
+        if child >= level.node_count {
+            let inner = child - level.node_count;
+            if inner < level.clusters.len() {
+                compute_cluster_size(inner, level, sizes, computing, depth + 1);
+            }
+        }
+    }
+
+    let nodes = level_nodes(&spec.children, level, sizes);
+    let (_, edges) = prepare_edges(&spec.edges, &spec.children);
+    let inner = layout(&nodes, &edges, level.cfg);
+    let padding = clamp_finite(spec.padding, 0.0, 0.0, MAX_SIZE);
+    let title_height = clamp_finite(spec.title_height, 0.0, 0.0, MAX_SIZE);
+    sizes[cluster] = ClusterSize {
+        width: clamp_finite(inner.width + padding * 2.0, 1.0, 1.0, MAX_COORD),
+        height: clamp_finite(
+            title_height + inner.height + padding * 2.0,
+            1.0,
+            1.0,
+            MAX_COORD,
+        ),
+    };
+    computing[cluster] = false;
+}
+
+fn level_nodes(
+    items: &[usize],
+    level: &HierarchyLevel<'_>,
+    sizes: &[ClusterSize],
+) -> Vec<LayoutNode> {
+    items
+        .iter()
+        .map(|&item| {
+            if item < level.node_count {
+                level.node_sizes.get(item).copied().unwrap_or(LayoutNode {
+                    width: 1.0,
+                    height: 1.0,
+                })
+            } else {
+                let size = sizes
+                    .get(item - level.node_count)
+                    .copied()
+                    .unwrap_or(ClusterSize {
+                        width: 1.0,
+                        height: 1.0,
+                    });
+                LayoutNode {
+                    width: size.width,
+                    height: size.height,
+                }
+            }
+        })
+        .collect()
+}
+
+fn prepare_edges(edges: &[HierarchyEdge], items: &[usize]) -> (Vec<usize>, Vec<LayoutEdge>) {
+    // Build the local-index lookup once. Repeated linear searches make this
+    // O(edges * items), which is costly for large nested diagrams.
+    let item_indices: HashMap<usize, usize> = items
+        .iter()
+        .copied()
+        .enumerate()
+        .map(|(index, item)| (item, index))
+        .collect();
+    let mut originals = Vec::with_capacity(edges.len());
+    let mut prepared = Vec::with_capacity(edges.len());
+    for edge in edges {
+        let (Some(&from), Some(&to)) = (item_indices.get(&edge.from), item_indices.get(&edge.to))
+        else {
+            continue;
+        };
+        originals.push(edge.index);
+        prepared.push(LayoutEdge {
+            from,
+            to,
+            label: edge.label,
+        });
+    }
+    (originals, prepared)
+}
+
+fn place_level(
+    items: &[usize],
+    edges: &[HierarchyEdge],
+    offset: (f64, f64),
+    depth: usize,
+    level: &HierarchyLevel<'_>,
+    sizes: &[ClusterSize],
+    result: &mut HierarchyResult,
+) -> (f64, f64) {
+    let nodes = level_nodes(items, level, sizes);
+    let (originals, prepared) = prepare_edges(edges, items);
+    let layout_result = layout(&nodes, &prepared, level.cfg);
+
+    for (local, &item) in items.iter().enumerate() {
+        let pos = layout_result.nodes.get(local).copied().unwrap_or(NodePos {
+            x: offset.0,
+            y: offset.1,
+        });
+        let x = clamp_finite(offset.0 + pos.x, 0.0, -MAX_COORD, MAX_COORD);
+        let y = clamp_finite(offset.1 + pos.y, 0.0, -MAX_COORD, MAX_COORD);
+        if item < level.node_count {
+            if item < result.nodes.len() {
+                result.nodes[item] = NodePos { x, y };
+            }
+            continue;
+        }
+
+        let cluster = item - level.node_count;
+        let Some(spec) = level.clusters.get(cluster) else {
+            continue;
+        };
+        let size = sizes.get(cluster).copied().unwrap_or(ClusterSize {
+            width: 1.0,
+            height: 1.0,
+        });
+        let padding = clamp_finite(spec.padding, 0.0, 0.0, MAX_SIZE);
+        let title_height = clamp_finite(spec.title_height, 0.0, 0.0, MAX_SIZE);
+        if cluster < result.clusters.len() {
+            result.clusters[cluster] = ClusterPlacement {
+                x,
+                y,
+                width: size.width,
+                height: size.height,
+                content_x: clamp_finite(x + padding, 0.0, -MAX_COORD, MAX_COORD),
+                content_y: clamp_finite(y + title_height + padding, 0.0, -MAX_COORD, MAX_COORD),
+            };
+        }
+        if depth >= MAX_HIERARCHY_DEPTH {
+            continue;
+        }
+        place_level(
+            &spec.children,
+            &spec.edges,
+            (
+                clamp_finite(x + padding, 0.0, -MAX_COORD, MAX_COORD),
+                clamp_finite(y + title_height + padding, 0.0, -MAX_COORD, MAX_COORD),
+            ),
+            depth + 1,
+            level,
+            sizes,
+            result,
+        );
+    }
+
+    for (index, route) in originals.iter().zip(layout_result.edges.iter()) {
+        if let Some(slot) = result.edges.get_mut(*index) {
+            *slot = translate_route(route, offset);
+        }
+    }
+    (layout_result.width, layout_result.height)
+}
+
+fn translate_route(route: &EdgeRoute, offset: (f64, f64)) -> EdgeRoute {
+    EdgeRoute {
+        points: route
+            .points
+            .iter()
+            .map(|&(x, y)| finite_point(x + offset.0, y + offset.1))
+            .collect(),
+        label_center: route
+            .label_center
+            .map(|(x, y)| finite_point(x + offset.0, y + offset.1)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1193,5 +1510,118 @@ mod tests {
                 assert!(x.is_finite() && y.is_finite());
             }
         }
+    }
+
+    fn h_edge(index: usize, from: usize, to: usize) -> HierarchyEdge {
+        HierarchyEdge {
+            index,
+            from,
+            to,
+            label: None,
+        }
+    }
+
+    fn h_cluster(children: Vec<usize>, edges: Vec<HierarchyEdge>) -> HierarchyCluster {
+        HierarchyCluster {
+            children,
+            edges,
+            title_height: 20.0,
+            padding: 10.0,
+        }
+    }
+
+    fn assert_finite_hierarchy(result: &HierarchyResult) {
+        assert!(result.width.is_finite() && result.height.is_finite());
+        for node in &result.nodes {
+            assert!(node.x.is_finite() && node.y.is_finite());
+        }
+        for cluster in &result.clusters {
+            assert!(cluster.x.is_finite() && cluster.y.is_finite());
+            assert!(cluster.width.is_finite() && cluster.height.is_finite());
+        }
+        for route in &result.edges {
+            for point in &route.points {
+                assert!(point.0.is_finite() && point.1.is_finite());
+            }
+            if let Some((x, y)) = route.label_center {
+                assert!(x.is_finite() && y.is_finite());
+            }
+        }
+    }
+
+    #[test]
+    fn hierarchy_routes_internal_and_boundary_edges() {
+        let nodes = vec![node(50.0, 20.0); 4];
+        let clusters = vec![
+            h_cluster(vec![0, 1], vec![h_edge(0, 0, 1)]),
+            h_cluster(vec![2, 3], vec![h_edge(1, 2, 3)]),
+        ];
+        let root_children = vec![4, 5];
+        let root_edges = vec![h_edge(2, 4, 5)];
+        let result = layout_hierarchy(
+            &nodes,
+            &clusters,
+            &root_children,
+            &root_edges,
+            3,
+            (0.0, 0.0),
+            &cfg(),
+        );
+
+        assert_finite_hierarchy(&result);
+        assert_eq!(result.nodes.len(), 4);
+        assert_eq!(result.clusters.len(), 2);
+        assert_eq!(result.edges.len(), 3);
+        for (cluster, ids) in [(0, [0, 1]), (1, [2, 3])] {
+            let box_rect = result.clusters[cluster];
+            for id in ids {
+                let pos = result.nodes[id];
+                assert!(pos.x >= box_rect.x - 0.01);
+                assert!(pos.y >= box_rect.y - 0.01);
+                assert!(pos.x + nodes[id].width <= box_rect.x + box_rect.width + 0.01);
+                assert!(pos.y + nodes[id].height <= box_rect.y + box_rect.height + 0.01);
+            }
+            let route = &result.edges[cluster];
+            for &(x, y) in &route.points {
+                assert!(x >= box_rect.x - 0.01 && x <= box_rect.x + box_rect.width + 0.01);
+                assert!(y >= box_rect.y - 0.01 && y <= box_rect.y + box_rect.height + 0.01);
+            }
+        }
+        let outside = &result.edges[2];
+        let from_box = result.clusters[0];
+        let to_box = result.clusters[1];
+        let start = outside.points[0];
+        let end = outside.points.last().copied().expect("route end");
+        assert!((start.1 - (from_box.y + from_box.height)).abs() < 0.01);
+        assert!((end.1 - to_box.y).abs() < 0.01);
+    }
+
+    #[test]
+    fn hierarchy_recurses_into_nested_clusters() {
+        let nodes = vec![node(60.0, 20.0); 3];
+        let clusters = vec![
+            h_cluster(vec![0, 1], vec![h_edge(0, 0, 1)]),
+            h_cluster(vec![2, 5], vec![h_edge(1, 2, 5)]),
+        ];
+        let result = layout_hierarchy(&nodes, &clusters, &[6], &[], 2, (0.0, 0.0), &cfg());
+
+        assert_finite_hierarchy(&result);
+        let inner = result.clusters[0];
+        let outer = result.clusters[1];
+        assert!(inner.x >= outer.x - 0.01);
+        assert!(inner.y >= outer.y - 0.01);
+        assert!(inner.x + inner.width <= outer.x + outer.width + 0.01);
+        assert!(inner.y + inner.height <= outer.y + outer.height + 0.01);
+        for id in [0, 1, 2] {
+            let pos = result.nodes[id];
+            assert!(pos.x >= outer.x - 0.01 && pos.y >= outer.y - 0.01);
+        }
+        assert_eq!(
+            format!("{result:?}"),
+            format!(
+                "{:?}",
+                layout_hierarchy(&nodes, &clusters, &[6], &[], 2, (0.0, 0.0), &cfg(),)
+            )
+        );
     }
 }

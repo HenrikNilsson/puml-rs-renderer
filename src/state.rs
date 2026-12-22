@@ -2,11 +2,19 @@
 
 use std::fmt::Write as _;
 
-use crate::layered::{self, Direction, LayoutConfig, LayoutEdge, LayoutNode};
+use crate::layered::{
+    Direction, HierarchyCluster, HierarchyEdge, LayoutConfig, LayoutNode, NodePos, layout_hierarchy,
+};
 use crate::svg::{
     clamp_finite, element_attrs, escape_xml, estimate_width, polyline_bounds, rect_bounds,
 };
 use crate::{DiagramTheme, MeasureWidthFn, RenderError, RenderWarning, RenderedElement, TextStyle};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ItemRef {
+    State(usize),
+    Cluster(usize),
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct StateNode {
@@ -14,6 +22,19 @@ struct StateNode {
     label: String,
     is_endpoint: bool,
     source_line: Option<usize>,
+    item: usize,
+    container: Option<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StateCluster {
+    name: String,
+    label: String,
+    source_line: Option<usize>,
+    parent: Option<usize>,
+    item: usize,
+    children: Vec<usize>,
+    edges: Vec<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -31,6 +52,34 @@ struct StateDiagram {
     transitions: Vec<Transition>,
     warnings: Vec<RenderWarning>,
     left_to_right: bool,
+    items: Vec<ItemRef>,
+    clusters: Vec<StateCluster>,
+    root_children: Vec<usize>,
+    root_edges: Vec<usize>,
+}
+
+#[derive(Clone, Copy)]
+struct NewState<'a> {
+    id: &'a str,
+    label: Option<&'a str>,
+    source_line: Option<usize>,
+    container: Option<usize>,
+}
+
+impl<'a> NewState<'a> {
+    fn new(
+        id: &'a str,
+        label: Option<&'a str>,
+        source_line: Option<usize>,
+        container: Option<usize>,
+    ) -> Self {
+        Self {
+            id,
+            label,
+            source_line,
+            container,
+        }
+    }
 }
 
 pub(crate) fn looks_like_state_diagram(source: &str) -> bool {
@@ -76,25 +125,201 @@ pub(crate) fn render_with_report(
 
 fn get_or_add_state(
     states: &mut Vec<StateNode>,
+    items: &mut Vec<ItemRef>,
     id: &str,
     label: Option<&str>,
     source_line: Option<usize>,
+    container: Option<usize>,
 ) -> usize {
     let id = id.trim().trim_matches('"');
-    if let Some(idx) = states.iter().position(|s| s.id == id) {
+    if let Some(idx) = states
+        .iter()
+        .position(|s| s.id == id && s.container == container)
+    {
         if states[idx].source_line.is_none() {
             states[idx].source_line = source_line;
         }
         idx
     } else {
         let idx = states.len();
+        let item = items.len();
+        items.push(ItemRef::State(idx));
         states.push(StateNode {
             id: id.to_string(),
             label: label.unwrap_or(id).to_string(),
             is_endpoint: id == "[*]",
             source_line,
+            item,
+            container,
         });
         idx
+    }
+}
+
+fn get_or_add_cluster(
+    clusters: &mut Vec<StateCluster>,
+    items: &mut Vec<ItemRef>,
+    name: &str,
+    label: &str,
+    source_line: Option<usize>,
+    parent: Option<usize>,
+) -> usize {
+    if let Some(idx) = clusters
+        .iter()
+        .position(|c| c.name == name && c.parent == parent)
+    {
+        return idx;
+    }
+    let idx = clusters.len();
+    let item = items.len();
+    items.push(ItemRef::Cluster(idx));
+    clusters.push(StateCluster {
+        name: name.to_string(),
+        label: label.to_string(),
+        source_line,
+        parent,
+        item,
+        children: Vec::new(),
+        edges: Vec::new(),
+    });
+    idx
+}
+
+fn register_child(
+    clusters: &mut [StateCluster],
+    root_children: &mut Vec<usize>,
+    child: usize,
+    parent: Option<usize>,
+) {
+    match parent.and_then(|idx| clusters.get_mut(idx)) {
+        Some(cluster) => {
+            if !cluster.children.contains(&child) {
+                cluster.children.push(child);
+            }
+        }
+        None => {
+            if !root_children.contains(&child) {
+                root_children.push(child);
+            }
+        }
+    }
+}
+
+fn add_state(
+    spec: NewState<'_>,
+    states: &mut Vec<StateNode>,
+    items: &mut Vec<ItemRef>,
+    clusters: &mut [StateCluster],
+    root_children: &mut Vec<usize>,
+) -> usize {
+    let idx = get_or_add_state(
+        states,
+        items,
+        spec.id,
+        spec.label,
+        spec.source_line,
+        spec.container,
+    );
+    let item = states[idx].item;
+    register_child(clusters, root_children, item, spec.container);
+    item
+}
+
+fn resolve_item(
+    name: &str,
+    container: Option<usize>,
+    states: &[StateNode],
+    clusters: &[StateCluster],
+) -> Option<usize> {
+    let mut scope = container;
+    for _ in 0..=clusters.len() {
+        if let Some(idx) = states
+            .iter()
+            .position(|s| s.id == name && s.container == scope)
+        {
+            return Some(states[idx].item);
+        }
+        if let Some(idx) = clusters
+            .iter()
+            .position(|c| c.name == name && c.parent == scope)
+        {
+            return Some(clusters[idx].item);
+        }
+        let cluster = scope?;
+        scope = clusters.get(cluster).and_then(|c| c.parent);
+    }
+    None
+}
+
+fn item_chain(
+    item: usize,
+    states: &[StateNode],
+    clusters: &[StateCluster],
+    items: &[ItemRef],
+) -> Vec<usize> {
+    let mut current = match items.get(item) {
+        Some(ItemRef::State(idx)) => states.get(*idx).and_then(|node| node.container),
+        Some(ItemRef::Cluster(idx)) => Some(*idx),
+        None => None,
+    };
+    let mut chain = Vec::new();
+    while let Some(cluster) = current {
+        if chain.len() > clusters.len() || chain.contains(&cluster) {
+            break;
+        }
+        chain.push(cluster);
+        current = clusters.get(cluster).and_then(|node| node.parent);
+    }
+    chain.reverse();
+    chain
+}
+
+fn deepest_common_cluster(left: &[usize], right: &[usize]) -> Option<usize> {
+    left.iter()
+        .zip(right.iter())
+        .take_while(|(a, b)| a == b)
+        .map(|(a, _)| *a)
+        .last()
+}
+
+fn item_for_owner(item: usize, owner: Option<usize>, diagram: &StateDiagram) -> Option<usize> {
+    match diagram.items.get(item)? {
+        ItemRef::State(idx) => {
+            let node = diagram.states.get(*idx)?;
+            let mut current = node.container;
+            for _ in 0..=diagram.clusters.len() {
+                match current {
+                    Some(cluster) => {
+                        let parent = diagram.clusters.get(cluster)?.parent;
+                        if Some(cluster) == owner {
+                            return Some(node.item);
+                        }
+                        if parent == owner {
+                            return diagram.clusters.get(cluster).map(|c| c.item);
+                        }
+                        current = parent;
+                    }
+                    None => {
+                        return if owner.is_none() {
+                            Some(node.item)
+                        } else {
+                            None
+                        };
+                    }
+                }
+            }
+            None
+        }
+        ItemRef::Cluster(idx) => {
+            let cluster = diagram.clusters.get(*idx)?;
+            if Some(*idx) == owner {
+                return None;
+            }
+            if cluster.parent == owner {
+                return Some(cluster.item);
+            }
+            None
+        }
     }
 }
 
@@ -102,6 +327,11 @@ fn parse_state_diagram(source: &str) -> Result<StateDiagram, RenderError> {
     let mut title: Option<String> = None;
     let mut states: Vec<StateNode> = Vec::new();
     let mut transitions: Vec<Transition> = Vec::new();
+    let mut items: Vec<ItemRef> = Vec::new();
+    let mut clusters: Vec<StateCluster> = Vec::new();
+    let mut root_children: Vec<usize> = Vec::new();
+    let mut root_edges: Vec<usize> = Vec::new();
+    let mut open: Vec<usize> = Vec::new();
     let mut warnings: Vec<RenderWarning> = Vec::new();
     let mut left_to_right = false;
 
@@ -122,6 +352,11 @@ fn parse_state_diagram(source: &str) -> Result<StateDiagram, RenderError> {
             continue;
         }
 
+        if line == "}" {
+            open.pop();
+            continue;
+        }
+
         if line.eq_ignore_ascii_case("left to right direction") {
             left_to_right = true;
             continue;
@@ -138,47 +373,100 @@ fn parse_state_diagram(source: &str) -> Result<StateDiagram, RenderError> {
 
         if let Some(rest) = line.strip_prefix("state ") {
             let rest = rest.trim();
-            // Composite states are flattened in Phase 3; strip only the
-            // trailing brace so it never becomes part of the state name.
-            let trimmed = rest.strip_suffix('{').unwrap_or(rest).trim();
-            if let Some((label, id)) = trimmed.split_once(" as ") {
-                get_or_add_state(
-                    &mut states,
-                    id.trim(),
-                    Some(label.trim().trim_matches('"')),
+            let opens_block = rest.ends_with('{');
+            let trimmed = rest
+                .strip_suffix('{')
+                .unwrap_or(rest)
+                .trim()
+                .trim_end_matches(';')
+                .trim();
+            let (label, name) = match trimmed.split_once(" as ") {
+                Some((label, name)) => (label.trim().trim_matches('"'), name.trim()),
+                None => (trimmed.trim_matches('"'), trimmed),
+            };
+            let container = open.last().copied();
+            let item = if opens_block {
+                let cluster = get_or_add_cluster(
+                    &mut clusters,
+                    &mut items,
+                    name,
+                    label,
                     Some(line_no),
+                    container,
                 );
+                let item = clusters[cluster].item;
+                register_child(&mut clusters, &mut root_children, item, container);
+                item
             } else {
-                get_or_add_state(&mut states, trimmed, None, Some(line_no));
+                match resolve_item(name, container, &states, &clusters) {
+                    Some(item) => item,
+                    None => add_state(
+                        NewState::new(name, Some(label), Some(line_no), container),
+                        &mut states,
+                        &mut items,
+                        &mut clusters,
+                        &mut root_children,
+                    ),
+                }
+            };
+            if opens_block {
+                let cluster = clusters
+                    .iter()
+                    .position(|c| c.item == item)
+                    .unwrap_or_else(|| clusters.len().saturating_sub(1));
+                open.push(cluster);
             }
-            // Minimal support for composite-state syntax: ignore the opening brace.
-            continue;
-        }
-
-        if line == "}" {
-            // Minimal support for composite-state blocks.
             continue;
         }
 
         if let Some((lhs, rhs_label)) = line.split_once("-->") {
+            let lhs = lhs.trim();
             let (rhs, label) = match rhs_label.split_once(':') {
                 Some((r, l)) => (r.trim(), l.trim().to_string()),
                 None => (rhs_label.trim(), String::new()),
             };
-            let from = get_or_add_state(&mut states, lhs, None, Some(line_no));
-            let to = get_or_add_state(&mut states, rhs, None, Some(line_no));
+            let container = open.last().copied();
+            let from = match resolve_item(lhs, container, &states, &clusters) {
+                Some(item) => item,
+                None => add_state(
+                    NewState::new(lhs, None, Some(line_no), container),
+                    &mut states,
+                    &mut items,
+                    &mut clusters,
+                    &mut root_children,
+                ),
+            };
+            let to = match resolve_item(rhs, container, &states, &clusters) {
+                Some(item) => item,
+                None => add_state(
+                    NewState::new(rhs, None, Some(line_no), container),
+                    &mut states,
+                    &mut items,
+                    &mut clusters,
+                    &mut root_children,
+                ),
+            };
+            let transition = transitions.len();
             transitions.push(Transition {
                 from,
                 to,
                 label,
                 source_line: Some(line_no),
             });
+            let from_chain = item_chain(from, &states, &clusters, &items);
+            let to_chain = item_chain(to, &states, &clusters, &items);
+            match deepest_common_cluster(&from_chain, &to_chain) {
+                Some(cluster) if cluster < clusters.len() => {
+                    clusters[cluster].edges.push(transition);
+                }
+                _ => root_edges.push(transition),
+            }
         } else {
             return Err(RenderError::Unsupported(line.to_string()));
         }
     }
 
-    if states.is_empty() {
+    if states.is_empty() && clusters.is_empty() {
         return Err(RenderError::Empty);
     }
 
@@ -188,6 +476,53 @@ fn parse_state_diagram(source: &str) -> Result<StateDiagram, RenderError> {
         transitions,
         warnings,
         left_to_right,
+        items,
+        clusters,
+        root_children,
+        root_edges,
+    })
+}
+
+fn compact_items(items: &[ItemRef]) -> (Vec<usize>, Vec<usize>) {
+    let state_count = items
+        .iter()
+        .filter(|item| matches!(item, ItemRef::State(_)))
+        .count();
+    let mut compact = vec![0_usize; items.len()];
+    let mut state_compact = Vec::with_capacity(state_count);
+    let mut state_slot = 0;
+    let mut cluster_slot = 0;
+    for (item_id, item) in items.iter().enumerate() {
+        match item {
+            ItemRef::State(_) => {
+                compact[item_id] = state_slot;
+                state_compact.push(state_slot);
+                state_slot += 1;
+            }
+            ItemRef::Cluster(_) => {
+                compact[item_id] = state_count + cluster_slot;
+                cluster_slot += 1;
+            }
+        }
+    }
+    (compact, state_compact)
+}
+
+fn hierarchy_edge(
+    index: usize,
+    owner: Option<usize>,
+    diagram: &StateDiagram,
+    compact: &[usize],
+    label_sizes: &[Option<(f64, f64)>],
+) -> Option<HierarchyEdge> {
+    let tr = diagram.transitions.get(index)?;
+    let from = item_for_owner(tr.from, owner, diagram)?;
+    let to = item_for_owner(tr.to, owner, diagram)?;
+    Some(HierarchyEdge {
+        index,
+        from: *compact.get(from)?,
+        to: *compact.get(to)?,
+        label: label_sizes.get(index).copied().flatten(),
     })
 }
 
@@ -201,6 +536,8 @@ fn render_state_svg(
     let box_h = 38.0;
     let endpoint_size = 24.0;
     let title_h = if diagram.title.is_some() { 32.0 } else { 0.0 };
+    let cluster_title_h = 28.0;
+    let cluster_padding = 12.0;
 
     let bold_style = TextStyle {
         font_family: &theme.font_family,
@@ -251,24 +588,52 @@ fn render_state_svg(
         })
         .collect();
 
+    let (compact, state_compact) = compact_items(&diagram.items);
+    let map_item = |item: usize| compact.get(item).copied().unwrap_or(0);
     let layout_nodes: Vec<LayoutNode> = widths
         .iter()
         .zip(heights.iter())
         .map(|(&width, &height)| LayoutNode { width, height })
         .collect();
-    let layout_edges: Vec<LayoutEdge> = diagram
-        .transitions
+    let root_children: Vec<usize> = diagram
+        .root_children
         .iter()
-        .zip(label_sizes.iter())
-        .map(|(tr, label)| LayoutEdge {
-            from: tr.from,
-            to: tr.to,
-            label: *label,
+        .map(|&item| map_item(item))
+        .collect();
+    let root_edges: Vec<HierarchyEdge> = diagram
+        .root_edges
+        .iter()
+        .filter_map(|&index| {
+            diagram.transitions.get(index)?;
+            hierarchy_edge(index, None, diagram, &compact, &label_sizes)
         })
         .collect();
-    let result = layered::layout(
+    let hierarchy_clusters: Vec<HierarchyCluster> = diagram
+        .clusters
+        .iter()
+        .enumerate()
+        .map(|(cluster, spec)| HierarchyCluster {
+            children: spec.children.iter().map(|&item| map_item(item)).collect(),
+            edges: spec
+                .edges
+                .iter()
+                .filter_map(|&index| {
+                    diagram.transitions.get(index)?;
+                    hierarchy_edge(index, Some(cluster), diagram, &compact, &label_sizes)
+                })
+                .collect(),
+            title_height: cluster_title_h,
+            padding: cluster_padding,
+        })
+        .collect();
+
+    let result = layout_hierarchy(
         &layout_nodes,
-        &layout_edges,
+        &hierarchy_clusters,
+        &root_children,
+        &root_edges,
+        diagram.transitions.len(),
+        (0.0, title_h),
         &LayoutConfig {
             direction: if diagram.left_to_right {
                 Direction::LeftToRight
@@ -283,7 +648,7 @@ fn render_state_svg(
     );
 
     let total_w = clamp_finite(result.width, 220.0, 1.0, f64::MAX).max(220.0);
-    let total_h = clamp_finite(result.height + title_h, 1.0, 1.0, f64::MAX);
+    let total_h = clamp_finite(result.height, 1.0, 1.0, f64::MAX);
 
     let mut svg = String::new();
     let mut elements = Vec::new();
@@ -315,6 +680,50 @@ fn render_state_svg(
         );
     }
 
+    // Composite states are drawn first so nested states sit on top of them.
+    for (i, (spec, place)) in diagram
+        .clusters
+        .iter()
+        .zip(result.clusters.iter())
+        .enumerate()
+    {
+        let x = clamp_finite(place.x, 0.0, 0.0, total_w);
+        let y = clamp_finite(place.y, 0.0, 0.0, total_h);
+        let w = clamp_finite(place.width, 1.0, 1.0, total_w);
+        let h = clamp_finite(place.height, 1.0, 1.0, total_h);
+        let composite_id = format!("composite-{}", i + 1);
+        let attrs = element_attrs(&composite_id, "state", spec.source_line);
+        let _ = writeln!(
+            svg,
+            r#"  <rect x="{x:.1}" y="{y:.1}" width="{w:.1}" height="{h:.1}" rx="10" fill="{surface}" stroke="{border}" stroke-width="1.5"{attrs}/>"#,
+            surface = escape_xml(&theme.surface),
+            border = escape_xml(&theme.border),
+        );
+        elements.push(RenderedElement {
+            id: composite_id,
+            kind: "state".to_string(),
+            source_line: spec.source_line,
+            label: Some(spec.label.clone()),
+            bounds: Some(rect_bounds(x, y, w, h)),
+        });
+        let divider_y = clamp_finite(y + cluster_title_h, 0.0, 0.0, total_h);
+        let right = clamp_finite(x + w, 0.0, 0.0, total_w);
+        let _ = writeln!(
+            svg,
+            r#"  <line x1="{x:.1}" y1="{divider_y:.1}" x2="{right:.1}" y2="{divider_y:.1}" stroke="{border}" stroke-width="1"/>"#,
+            border = escape_xml(&theme.border),
+        );
+        let _ = writeln!(
+            svg,
+            r#"  <text x="{:.1}" y="{:.1}" text-anchor="middle" font-size="{fs:.1}" font-weight="600" fill="{text}">{label}</text>"#,
+            x + w / 2.0,
+            y + cluster_title_h / 2.0 + 4.5,
+            fs = theme.font_size,
+            text = escape_xml(&theme.text),
+            label = escape_xml(&spec.label),
+        );
+    }
+
     for (i, (tr, route)) in diagram
         .transitions
         .iter()
@@ -327,7 +736,7 @@ fn render_state_svg(
             .map(|&(x, y)| {
                 (
                     clamp_finite(x, 0.0, 0.0, total_w),
-                    clamp_finite(y + title_h, 0.0, 0.0, total_h),
+                    clamp_finite(y, 0.0, 0.0, total_h),
                 )
             })
             .collect();
@@ -359,7 +768,7 @@ fn render_state_svg(
             (label_sizes.get(i).copied().flatten(), route.label_center)
         {
             let cx = clamp_finite(cx, 0.0, 0.0, total_w);
-            let cy = clamp_finite(cy + title_h, 0.0, 0.0, total_h);
+            let cy = clamp_finite(cy, 0.0, 0.0, total_h);
             let lx = clamp_finite(cx - label_w / 2.0, 0.0, 0.0, total_w);
             let ly = clamp_finite(cy - label_h / 2.0, 0.0, 0.0, total_h);
             let _ = writeln!(
@@ -378,9 +787,14 @@ fn render_state_svg(
         }
     }
 
-    for (i, (state, pos)) in diagram.states.iter().zip(result.nodes.iter()).enumerate() {
+    for (i, state) in diagram.states.iter().enumerate() {
+        let compact_id = state_compact.get(i).copied().unwrap_or(0);
+        let pos = result.nodes.get(compact_id).copied().unwrap_or(NodePos {
+            x: padding,
+            y: title_h + padding,
+        });
         let x = clamp_finite(pos.x, 0.0, 0.0, total_w);
-        let y = clamp_finite(pos.y + title_h, 0.0, 0.0, total_h);
+        let y = clamp_finite(pos.y, 0.0, 0.0, total_h);
         let w = widths.get(i).copied().unwrap_or(endpoint_size);
         let h = heights.get(i).copied().unwrap_or(box_h);
         let state_id = format!("state-{}", i + 1);

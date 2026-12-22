@@ -2,7 +2,9 @@
 
 use std::fmt::Write as _;
 
-use crate::layered::{self, Direction, LayoutConfig, LayoutEdge, LayoutNode};
+use crate::layered::{
+    Direction, HierarchyCluster, HierarchyEdge, LayoutConfig, LayoutNode, NodePos, layout_hierarchy,
+};
 use crate::svg::{
     clamp_finite, element_attrs, escape_xml, estimate_width, polyline_bounds, rect_bounds,
 };
@@ -23,6 +25,30 @@ struct ClassNode {
     fields: Vec<String>,
     methods: Vec<String>,
     source_line: Option<usize>,
+    item: usize,
+    container: Option<usize>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ItemRef {
+    Class(usize),
+    Cluster(usize),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ClassCluster {
+    title: String,
+    source_line: Option<usize>,
+    parent: Option<usize>,
+    item: usize,
+    children: Vec<usize>,
+    edges: Vec<usize>,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum OpenBlock {
+    Class(usize),
+    Cluster(usize),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -79,6 +105,10 @@ pub(crate) struct ClassDiagram {
     classes: Vec<ClassNode>,
     relations: Vec<Relation>,
     left_to_right: bool,
+    items: Vec<ItemRef>,
+    clusters: Vec<ClassCluster>,
+    root_children: Vec<usize>,
+    root_edges: Vec<usize>,
 }
 
 pub(crate) fn looks_like_class_diagram(source: &str) -> bool {
@@ -123,7 +153,8 @@ pub(crate) fn looks_like_class_diagram(source: &str) -> bool {
                 || line.contains("..|>")
                 || line.contains("<|..")
                 || line.contains("--o")
-                || line.contains("--*"))
+                || line.contains("--*")
+                || (line.contains("--") && !line.contains("-->")))
         {
             // Heuristic: class-specific relation operators (not plain `-->` arrows).
             has_relation = true;
@@ -157,9 +188,11 @@ struct ClassRenderOutput {
 
 fn get_or_add_class(
     classes: &mut Vec<ClassNode>,
+    items: &mut Vec<ItemRef>,
     name: &str,
     kind: ClassKind,
     source_line: Option<usize>,
+    container: Option<usize>,
 ) -> usize {
     let name = name.trim().trim_matches('"');
     if let Some(idx) = classes.iter().position(|c| c.name == name) {
@@ -169,14 +202,74 @@ fn get_or_add_class(
         idx
     } else {
         let idx = classes.len();
+        let item = items.len();
+        items.push(ItemRef::Class(idx));
         classes.push(ClassNode {
             name: name.to_string(),
             kind,
             fields: Vec::new(),
             methods: Vec::new(),
             source_line,
+            item,
+            container,
         });
         idx
+    }
+}
+
+fn get_or_add_cluster(
+    clusters: &mut Vec<ClassCluster>,
+    items: &mut Vec<ItemRef>,
+    title: &str,
+    source_line: Option<usize>,
+    parent: Option<usize>,
+) -> usize {
+    if let Some(idx) = clusters
+        .iter()
+        .position(|c| c.title == title && c.parent == parent)
+    {
+        return idx;
+    }
+    let idx = clusters.len();
+    let item = items.len();
+    items.push(ItemRef::Cluster(idx));
+    clusters.push(ClassCluster {
+        title: title.to_string(),
+        source_line,
+        parent,
+        item,
+        children: Vec::new(),
+        edges: Vec::new(),
+    });
+    idx
+}
+
+fn open_cluster(open: &[OpenBlock]) -> Option<usize> {
+    open.iter().rev().find_map(|block| match block {
+        OpenBlock::Cluster(cluster) => Some(*cluster),
+        OpenBlock::Class(_) => None,
+    })
+}
+
+fn open_class(open: &[OpenBlock]) -> Option<usize> {
+    match open.last() {
+        Some(OpenBlock::Class(class)) => Some(*class),
+        _ => None,
+    }
+}
+
+fn register_child(
+    clusters: &mut [ClassCluster],
+    root_children: &mut Vec<usize>,
+    child: usize,
+    parent: Option<usize>,
+) {
+    let children = match parent.and_then(|idx| clusters.get_mut(idx)) {
+        Some(cluster) => &mut cluster.children,
+        None => root_children,
+    };
+    if !children.contains(&child) {
+        children.push(child);
     }
 }
 
@@ -184,7 +277,11 @@ fn parse_class_diagram(source: &str) -> Result<(ClassDiagram, Vec<RenderWarning>
     let mut title: Option<String> = None;
     let mut classes: Vec<ClassNode> = Vec::new();
     let mut relations: Vec<Relation> = Vec::new();
-    let mut current: Option<usize> = None;
+    let mut items: Vec<ItemRef> = Vec::new();
+    let mut clusters: Vec<ClassCluster> = Vec::new();
+    let mut root_children: Vec<usize> = Vec::new();
+    let mut root_edges: Vec<usize> = Vec::new();
+    let mut open: Vec<OpenBlock> = Vec::new();
     let mut left_to_right = false;
     let mut warnings: Vec<RenderWarning> = Vec::new();
 
@@ -197,11 +294,7 @@ fn parse_class_diagram(source: &str) -> Result<(ClassDiagram, Vec<RenderWarning>
         if line.starts_with("@startuml") || line.starts_with("@enduml") {
             continue;
         }
-        if line.starts_with("skinparam ")
-            || line.starts_with("hide ")
-            || line.starts_with("package ")
-            || line.starts_with("namespace ")
-        {
+        if line.starts_with("skinparam ") || line.starts_with("hide ") {
             warnings.push(RenderWarning {
                 message: "class diagram grouping/style lines are ignored".to_string(),
                 source_line: Some(line_no),
@@ -209,10 +302,16 @@ fn parse_class_diagram(source: &str) -> Result<(ClassDiagram, Vec<RenderWarning>
             continue;
         }
 
-        if let Some(idx) = current {
-            if line == "}" {
-                current = None;
-            } else if line.contains('(') {
+        if line == "}" {
+            if open.pop().is_none() {
+                return Err(RenderError::Unsupported(format!(
+                    "unexpected closing brace on line {line_no}"
+                )));
+            }
+            continue;
+        }
+        if let Some(idx) = open_class(&open) {
+            if line.contains('(') {
                 classes[idx].methods.push(line.to_string());
             } else {
                 classes[idx].fields.push(line.to_string());
@@ -234,12 +333,38 @@ fn parse_class_diagram(source: &str) -> Result<(ClassDiagram, Vec<RenderWarning>
             continue;
         }
 
-        if let Some((kind, rest)) = parse_class_header(line) {
+        if let Some(rest) = line
+            .strip_prefix("package ")
+            .or_else(|| line.strip_prefix("namespace "))
+        {
+            let rest = rest.trim();
             let opens_block = rest.ends_with('{');
-            let name = rest.trim_end_matches('{').trim();
-            let idx = get_or_add_class(&mut classes, name, kind, Some(line_no));
+            let name = rest
+                .strip_suffix('{')
+                .unwrap_or(rest)
+                .trim()
+                .trim_matches('"');
+            let parent = open_cluster(&open);
+            let cluster =
+                get_or_add_cluster(&mut clusters, &mut items, name, Some(line_no), parent);
+            let item = clusters[cluster].item;
+            register_child(&mut clusters, &mut root_children, item, parent);
             if opens_block {
-                current = Some(idx);
+                open.push(OpenBlock::Cluster(cluster));
+            }
+            continue;
+        }
+
+        if let Some((kind, rest)) = parse_class_header(line) {
+            let rest = rest.trim();
+            let opens_block = rest.ends_with('{');
+            let name = rest.strip_suffix('{').unwrap_or(rest).trim();
+            let parent = open_cluster(&open);
+            let idx = get_or_add_class(&mut classes, &mut items, name, kind, Some(line_no), parent);
+            let item = classes[idx].item;
+            register_child(&mut clusters, &mut root_children, item, parent);
+            if opens_block {
+                open.push(OpenBlock::Class(idx));
             }
             continue;
         }
@@ -249,8 +374,41 @@ fn parse_class_diagram(source: &str) -> Result<(ClassDiagram, Vec<RenderWarning>
                 Some((r, l)) => (r.trim(), l.trim().to_string()),
                 None => (rhs_label.trim(), String::new()),
             };
-            let from = get_or_add_class(&mut classes, lhs, ClassKind::Class, Some(line_no));
-            let to = get_or_add_class(&mut classes, rhs, ClassKind::Class, Some(line_no));
+            let parent = open_cluster(&open);
+            let from = get_or_add_class(
+                &mut classes,
+                &mut items,
+                lhs,
+                ClassKind::Class,
+                Some(line_no),
+                parent,
+            );
+            let to = get_or_add_class(
+                &mut classes,
+                &mut items,
+                rhs,
+                ClassKind::Class,
+                Some(line_no),
+                parent,
+            );
+            // Relation endpoints are nodes too. Register implicit classes in
+            // the hierarchy so they participate in layout even without an
+            // explicit `class` declaration.
+            let from_item = classes[from].item;
+            let to_item = classes[to].item;
+            register_child(
+                &mut clusters,
+                &mut root_children,
+                from_item,
+                classes[from].container,
+            );
+            register_child(
+                &mut clusters,
+                &mut root_children,
+                to_item,
+                classes[to].container,
+            );
+            let relation = relations.len();
             relations.push(Relation {
                 from,
                 to,
@@ -260,9 +418,25 @@ fn parse_class_diagram(source: &str) -> Result<(ClassDiagram, Vec<RenderWarning>
                 marker_end,
                 source_line: Some(line_no),
             });
+            let from_chain = class_chain(from, &classes, &clusters);
+            let to_chain = class_chain(to, &classes, &clusters);
+            match deepest_common_cluster(&from_chain, &to_chain) {
+                Some(cluster) => clusters[cluster].edges.push(relation),
+                None => root_edges.push(relation),
+            }
         } else {
             return Err(RenderError::Unsupported(line.to_string()));
         }
+    }
+
+    if let Some(block) = open.last() {
+        let description = match block {
+            OpenBlock::Class(index) => format!("class '{}'", classes[*index].name),
+            OpenBlock::Cluster(index) => format!("package '{}'", clusters[*index].title),
+        };
+        return Err(RenderError::Unsupported(format!(
+            "unclosed {description} block"
+        )));
     }
 
     if classes.is_empty() {
@@ -275,9 +449,70 @@ fn parse_class_diagram(source: &str) -> Result<(ClassDiagram, Vec<RenderWarning>
             classes,
             relations,
             left_to_right,
+            items,
+            clusters,
+            root_children,
+            root_edges,
         },
         warnings,
     ))
+}
+
+fn class_chain(class: usize, classes: &[ClassNode], clusters: &[ClassCluster]) -> Vec<usize> {
+    let mut chain = Vec::new();
+    let mut current = classes.get(class).and_then(|node| node.container);
+    while let Some(cluster) = current {
+        if chain.len() > clusters.len() || chain.contains(&cluster) {
+            break;
+        }
+        chain.push(cluster);
+        current = clusters.get(cluster).and_then(|node| node.parent);
+    }
+    chain.reverse();
+    chain
+}
+
+fn deepest_common_cluster(left: &[usize], right: &[usize]) -> Option<usize> {
+    left.iter()
+        .zip(right.iter())
+        .take_while(|(a, b)| a == b)
+        .map(|(a, _)| *a)
+        .last()
+}
+
+fn item_for_owner(
+    class: usize,
+    owner: Option<usize>,
+    classes: &[ClassNode],
+    clusters: &[ClassCluster],
+) -> Option<usize> {
+    let node = classes.get(class)?;
+    let mut current = node.container;
+    for _ in 0..=clusters.len() {
+        match current {
+            Some(cluster) => {
+                let parent = clusters.get(cluster)?.parent;
+                // A class directly in this level is drawn as itself. A class in
+                // a nested package is represented by the child package that
+                // contains it, so cross-boundary edges attach to that box.
+                if Some(cluster) == owner {
+                    return Some(node.item);
+                }
+                if parent == owner {
+                    return clusters.get(cluster).map(|cluster| cluster.item);
+                }
+                current = parent;
+            }
+            None => {
+                return if owner.is_none() {
+                    Some(node.item)
+                } else {
+                    None
+                };
+            }
+        }
+    }
+    None
 }
 
 fn parse_class_header(line: &str) -> Option<(ClassKind, &str)> {
@@ -328,6 +563,49 @@ fn header_label(cls: &ClassNode) -> String {
     }
 }
 
+fn compact_items(items: &[ItemRef]) -> (Vec<usize>, Vec<usize>) {
+    let class_count = items
+        .iter()
+        .filter(|item| matches!(item, ItemRef::Class(_)))
+        .count();
+    let mut compact = vec![0_usize; items.len()];
+    let mut class_compact = Vec::with_capacity(class_count);
+    let mut class_slot = 0;
+    let mut cluster_slot = 0;
+    for (item_id, item) in items.iter().enumerate() {
+        match item {
+            ItemRef::Class(_) => {
+                compact[item_id] = class_slot;
+                class_compact.push(class_slot);
+                class_slot += 1;
+            }
+            ItemRef::Cluster(_) => {
+                compact[item_id] = class_count + cluster_slot;
+                cluster_slot += 1;
+            }
+        }
+    }
+    (compact, class_compact)
+}
+
+fn hierarchy_edge(
+    index: usize,
+    owner: Option<usize>,
+    diagram: &ClassDiagram,
+    compact: &[usize],
+    label_sizes: &[Option<(f64, f64)>],
+) -> Option<HierarchyEdge> {
+    let rel = diagram.relations.get(index)?;
+    let from_item = item_for_owner(rel.from, owner, &diagram.classes, &diagram.clusters)?;
+    let to_item = item_for_owner(rel.to, owner, &diagram.classes, &diagram.clusters)?;
+    Some(HierarchyEdge {
+        index,
+        from: *compact.get(from_item)?,
+        to: *compact.get(to_item)?,
+        label: label_sizes.get(index).copied().flatten(),
+    })
+}
+
 fn render_class_svg(
     diagram: &ClassDiagram,
     theme: &DiagramTheme,
@@ -339,6 +617,8 @@ fn render_class_svg(
     let header_h = 30.0;
     let pad_x = 14.0;
     let title_h = if diagram.title.is_some() { 32.0 } else { 0.0 };
+    let cluster_title_h = 28.0;
+    let cluster_padding = 12.0;
 
     let bold_style = TextStyle {
         font_family: &theme.font_family,
@@ -359,7 +639,6 @@ fn render_class_svg(
     let mut header_labels = Vec::with_capacity(diagram.classes.len());
     let mut widths = Vec::with_capacity(diagram.classes.len());
     let mut heights = Vec::with_capacity(diagram.classes.len());
-
     for cls in &diagram.classes {
         let header = header_label(cls);
         let mut max_w = estimate_width(&header, &bold_style, measure_width).max(100.0);
@@ -390,24 +669,52 @@ fn render_class_svg(
         })
         .collect();
 
+    let (compact, class_compact) = compact_items(&diagram.items);
+    let map_item = |item: usize| compact.get(item).copied().unwrap_or(0);
     let layout_nodes: Vec<LayoutNode> = widths
         .iter()
         .zip(heights.iter())
         .map(|(&width, &height)| LayoutNode { width, height })
         .collect();
-    let layout_edges: Vec<LayoutEdge> = diagram
-        .relations
+    let root_children: Vec<usize> = diagram
+        .root_children
         .iter()
-        .zip(label_sizes.iter())
-        .map(|(rel, label)| LayoutEdge {
-            from: rel.from,
-            to: rel.to,
-            label: *label,
+        .map(|&item| map_item(item))
+        .collect();
+    let root_edges: Vec<HierarchyEdge> = diagram
+        .root_edges
+        .iter()
+        .filter_map(|&index| {
+            diagram.relations.get(index)?;
+            hierarchy_edge(index, None, diagram, &compact, &label_sizes)
         })
         .collect();
-    let result = layered::layout(
+    let hierarchy_clusters: Vec<HierarchyCluster> = diagram
+        .clusters
+        .iter()
+        .enumerate()
+        .map(|(cluster, spec)| HierarchyCluster {
+            children: spec.children.iter().map(|&item| map_item(item)).collect(),
+            edges: spec
+                .edges
+                .iter()
+                .filter_map(|&index| {
+                    diagram.relations.get(index)?;
+                    hierarchy_edge(index, Some(cluster), diagram, &compact, &label_sizes)
+                })
+                .collect(),
+            title_height: cluster_title_h,
+            padding: cluster_padding,
+        })
+        .collect();
+
+    let result = layout_hierarchy(
         &layout_nodes,
-        &layout_edges,
+        &hierarchy_clusters,
+        &root_children,
+        &root_edges,
+        diagram.relations.len(),
+        (0.0, title_h),
         &LayoutConfig {
             direction: if diagram.left_to_right {
                 Direction::LeftToRight
@@ -422,7 +729,7 @@ fn render_class_svg(
     );
 
     let total_w = clamp_finite(result.width, 220.0, 1.0, f64::MAX).max(220.0);
-    let total_h = clamp_finite(result.height + title_h, 1.0, 1.0, f64::MAX);
+    let total_h = clamp_finite(result.height, 1.0, 1.0, f64::MAX);
 
     let mut svg = String::new();
     let mut elements: Vec<crate::RenderedElement> = Vec::new();
@@ -484,19 +791,60 @@ fn render_class_svg(
         );
     }
 
-    for (i, (rel, route)) in diagram
-        .relations
+    for (i, (spec, place)) in diagram
+        .clusters
         .iter()
-        .zip(result.edges.iter())
+        .zip(result.clusters.iter())
         .enumerate()
     {
+        let x = clamp_finite(place.x, 0.0, 0.0, total_w);
+        let y = clamp_finite(place.y, 0.0, 0.0, total_h);
+        let w = clamp_finite(place.width, 1.0, 1.0, total_w);
+        let h = clamp_finite(place.height, 1.0, 1.0, total_h);
+        let cluster_id = format!("package-{}", i + 1);
+        let attrs = element_attrs(&cluster_id, "package", spec.source_line);
+        let _ = writeln!(
+            svg,
+            r#"  <rect x="{x:.1}" y="{y:.1}" width="{w:.1}" height="{h:.1}" rx="6" fill="{surface}" stroke="{border}" stroke-width="1.2"{attrs}/>"#,
+            surface = escape_xml(&theme.surface),
+            border = escape_xml(&theme.border),
+        );
+        elements.push(crate::RenderedElement {
+            id: cluster_id,
+            kind: "package".to_string(),
+            source_line: spec.source_line,
+            label: Some(spec.title.clone()),
+            bounds: Some(rect_bounds(x, y, w, h)),
+        });
+        let divider_y = clamp_finite(y + cluster_title_h, 0.0, 0.0, total_h);
+        let right = clamp_finite(x + w, 0.0, 0.0, total_w);
+        let _ = writeln!(
+            svg,
+            r#"  <line x1="{x:.1}" y1="{divider_y:.1}" x2="{right:.1}" y2="{divider_y:.1}" stroke="{border}" stroke-width="1"/>"#,
+            border = escape_xml(&theme.border),
+        );
+        let _ = writeln!(
+            svg,
+            r#"  <text x="{:.1}" y="{:.1}" text-anchor="middle" font-size="{fs:.1}" font-weight="600" fill="{text}">{label}</text>"#,
+            x + w / 2.0,
+            y + cluster_title_h / 2.0 + 4.5,
+            fs = theme.font_size,
+            text = escape_xml(&theme.text),
+            label = escape_xml(&spec.title),
+        );
+    }
+
+    for (i, rel) in diagram.relations.iter().enumerate() {
+        let Some(route) = result.edges.get(i) else {
+            continue;
+        };
         let points: Vec<(f64, f64)> = route
             .points
             .iter()
             .map(|&(x, y)| {
                 (
                     clamp_finite(x, 0.0, 0.0, total_w),
-                    clamp_finite(y + title_h, 0.0, 0.0, total_h),
+                    clamp_finite(y, 0.0, 0.0, total_h),
                 )
             })
             .collect();
@@ -535,7 +883,7 @@ fn render_class_svg(
             (label_sizes.get(i).copied().flatten(), route.label_center)
         {
             let cx = clamp_finite(cx, 0.0, 0.0, total_w);
-            let cy = clamp_finite(cy + title_h, 0.0, 0.0, total_h);
+            let cy = clamp_finite(cy, 0.0, 0.0, total_h);
             let lx = clamp_finite(cx - label_w / 2.0, 0.0, 0.0, total_w);
             let ly = clamp_finite(cy - label_h / 2.0, 0.0, 0.0, total_h);
             let _ = writeln!(
@@ -554,9 +902,14 @@ fn render_class_svg(
         }
     }
 
-    for (i, (cls, pos)) in diagram.classes.iter().zip(result.nodes.iter()).enumerate() {
+    for (i, cls) in diagram.classes.iter().enumerate() {
+        let compact_id = class_compact.get(i).copied().unwrap_or(0);
+        let pos = result.nodes.get(compact_id).copied().unwrap_or(NodePos {
+            x: padding,
+            y: title_h + padding,
+        });
         let x = clamp_finite(pos.x, 0.0, 0.0, total_w);
-        let y = clamp_finite(pos.y + title_h, 0.0, 0.0, total_h);
+        let y = clamp_finite(pos.y, 0.0, 0.0, total_h);
         let w = widths.get(i).copied().unwrap_or(128.0);
         let h = heights.get(i).copied().unwrap_or(header_h + 16.0);
         let cls_id = format!("class-{}", i + 1);

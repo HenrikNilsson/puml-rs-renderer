@@ -249,11 +249,12 @@ fn class_left_to_right_direction_is_used() {
 }
 
 fn state_source(direction: bool) -> String {
-    let mut source = String::from("@startuml\ntitle Workflow\n[*] --> S0\n");
+    let mut source = String::from("@startuml\ntitle Workflow\n");
     for i in 0..11 {
         source.push_str(&format!("state S{i} {{\n"));
         source.push_str("}\n");
     }
+    source.push_str("[*] --> S0\n");
     for i in 0..10 {
         source.push_str(&format!("S{i} --> S{} : step{i}\n", i + 1));
     }
@@ -419,4 +420,153 @@ fn component_left_to_right_direction_is_used() {
         again.svg
     });
     assert_ne!(top_to_bottom.svg, left_to_right.svg);
+}
+
+#[test]
+fn class_packages_layout_nested_contents() {
+    let source = "@startuml\ntitle Packages\npackage Front {\n  class UI\n  class View\n  UI --> View : renders\n}\npackage Back {\n  class API\n  class DB\n  API --> DB : queries\n}\nView --> API : calls\n@enduml";
+    let theme = DiagramTheme::default();
+
+    let first = render_with_report(source, &theme, None).expect("render class packages");
+    let second = render_with_report(source, &theme, None).expect("render class packages");
+
+    assert_eq!(first.diagram_kind, DiagramKind::Class);
+    assert!(first.svg.starts_with("<svg"));
+    assert_matching_tags(&first.svg);
+    assert_eq!(first.svg, second.svg);
+    assert!(!first.svg.contains("NaN"));
+    assert!(!first.svg.contains("inf"));
+    for label in [
+        "Front", "Back", "UI", "View", "API", "DB", "renders", "queries", "calls",
+    ] {
+        assert!(
+            first.svg.contains(&format!(">{label}</text>")),
+            "missing label {label}"
+        );
+    }
+    assert_eq!(
+        first
+            .elements
+            .iter()
+            .filter(|element| element.kind == "package")
+            .count(),
+        2
+    );
+    assert_eq!(
+        first
+            .elements
+            .iter()
+            .filter(|element| element.kind == "class")
+            .count(),
+        4
+    );
+    assert_eq!(
+        first
+            .elements
+            .iter()
+            .filter(|element| element.kind == "relation")
+            .count(),
+        3
+    );
+    assert!(
+        first
+            .elements
+            .iter()
+            .any(|element| element.kind == "package" && element.label.as_deref() == Some("Front"))
+    );
+}
+
+#[test]
+fn class_example_still_renders() {
+    let source = include_str!("../examples/class.puml");
+    let report =
+        render_with_report(source, &DiagramTheme::default(), None).expect("render example");
+    assert_eq!(report.diagram_kind, DiagramKind::Class);
+    assert!(report.svg.starts_with("<svg"));
+    assert_matching_tags(&report.svg);
+    assert!(!report.svg.contains("NaN"));
+    assert!(!report.svg.contains("inf"));
+    assert!(report.svg.contains("Repository</text>"));
+    assert!(report.svg.contains(">User</text>"));
+    assert!(report.svg.contains(">implements</text>"));
+}
+
+#[test]
+fn state_composite_layout_nests_and_routes_boundary_edges() {
+    let source = "@startuml\nstate Outer {\n  [*] --> A\n  A --> B : inner\n}\nstate Done\nOuter --> Done : outer\n@enduml";
+    let theme = DiagramTheme::default();
+
+    let first = render_with_report(source, &theme, None).expect("render composite state");
+    let second = render_with_report(source, &theme, None).expect("render composite state");
+
+    assert_eq!(first.diagram_kind, DiagramKind::State);
+    assert!(first.svg.starts_with("<svg"));
+    assert_matching_tags(&first.svg);
+    assert_eq!(first.svg, second.svg);
+    assert!(!first.svg.contains("NaN"));
+    assert!(!first.svg.contains("inf"));
+    for label in ["Outer", "A", "B", "Done", "inner", "outer"] {
+        assert!(
+            first.svg.contains(&format!(">{label}</text>")),
+            "missing label {label}"
+        );
+    }
+    assert_eq!(
+        first
+            .elements
+            .iter()
+            .filter(|element| element.kind == "state")
+            .count(),
+        5
+    );
+    assert_eq!(
+        first
+            .elements
+            .iter()
+            .filter(|element| element.kind == "transition")
+            .count(),
+        3
+    );
+    assert!(
+        first
+            .elements
+            .iter()
+            .any(|element| element.label.as_deref() == Some("Outer"))
+    );
+}
+
+#[test]
+fn state_nested_composites_are_deterministic() {
+    let source = "@startuml\nstate Outer {\n  state Inner {\n    X --> Y : deep\n  }\n  Inner --> Z : middle\n}\nstate Fin\nOuter --> Fin : last\n@enduml";
+    let theme = DiagramTheme::default();
+
+    let first = render_with_report(source, &theme, None).expect("render nested states");
+    let second = render_with_report(source, &theme, None).expect("render nested states");
+
+    assert_eq!(first.svg, second.svg);
+    assert_matching_tags(&first.svg);
+    for label in [
+        "Outer", "Inner", "X", "Y", "Z", "Fin", "deep", "middle", "last",
+    ] {
+        assert!(
+            first.svg.contains(&format!(">{label}</text>")),
+            "missing label {label}"
+        );
+    }
+    assert_eq!(
+        first
+            .elements
+            .iter()
+            .filter(|element| element.kind == "state")
+            .count(),
+        6
+    );
+    assert_eq!(
+        first
+            .elements
+            .iter()
+            .filter(|element| element.kind == "transition")
+            .count(),
+        3
+    );
 }
