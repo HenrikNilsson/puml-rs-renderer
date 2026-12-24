@@ -669,6 +669,36 @@ fn assign_coordinates(
         }
     }
 
+    // Left-align every layer so content starts at top-left instead of sweeping
+    // diagonally across the canvas. Preserves left-to-right order within each
+    // layer; only shifts whole layers horizontally.
+    let layer_min_x: Vec<f64> = orders
+        .iter()
+        .map(|order| {
+            order
+                .iter()
+                .map(|&id| {
+                    let width = draw_widths.get(id).copied().unwrap_or(cells[id].width);
+                    center_x[id] - width / 2.0
+                })
+                .fold(f64::INFINITY, f64::min)
+        })
+        .collect();
+    let global_min_x = layer_min_x.iter().copied().fold(f64::INFINITY, f64::min);
+    if global_min_x.is_finite() {
+        for (layer_idx, order) in orders.iter().enumerate() {
+            let shift = global_min_x - layer_min_x[layer_idx];
+            if shift.is_finite() && shift != 0.0 {
+                for &id in order.iter() {
+                    if id < center_x.len() {
+                        center_x[id] =
+                            clamp_finite(center_x[id] + shift, 0.0, -MAX_COORD, MAX_COORD);
+                    }
+                }
+            }
+        }
+    }
+
     let min_x = cells
         .iter()
         .enumerate()
